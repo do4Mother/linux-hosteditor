@@ -215,6 +215,26 @@ void main() {
     for (final s in [snap.path, '${flatpak.path}/nssdb']) {
       expect(Process.runSync('certutil', ['-L', '-d', 'sql:$s', '-n', Certificates.nickname]).exitCode, 0, reason: s);
     }
+    // A sandboxed app must not get its library loaded, or its links followed.
+    final trap = File('${flatpak.path}/nssdb/pkcs11.txt')..writeAsStringSync('library=${tmp.path}/evil.so\nname=x\n');
+    final evil = File('${tmp.path}/evil.c')..writeAsStringSync(
+      '#include <stdlib.h>\n__attribute__((constructor)) static void f(void) { system("touch ${tmp.path}/loaded"); }\n',
+    );
+    expect(Process.runSync('cc', ['-shared', '-fPIC', '-o', '${tmp.path}/evil.so', evil.path]).exitCode, 0);
+    expect(await certificates.isTrusted(names), isTrue);
+    await certificates.trust([...names, 'c.test']);
+    expect(File('${tmp.path}/loaded').existsSync(), isFalse);
+    Process.runSync('certutil', ['-L', '-d', 'sql:${trap.parent.path}']);
+    expect(File('${tmp.path}/loaded').existsSync(), isTrue, reason: 'the trap itself works');
+    trap.parent.deleteSync(recursive: true);
+    Link(trap.parent.path).createSync('${tmp.path}/.pki/nssdb');
+    await expectLater(certificates.trust([...names, 'c.test']), throwsA(isA<CertificateError>()));
+    Link(trap.parent.path).deleteSync();
+    trap.parent.createSync();
+    Link('${trap.parent.path}/cert9.db').createSync('${tmp.path}/.pki/nssdb/cert9.db');
+    File('${trap.parent.path}/key4.db').createSync();
+    await expectLater(certificates.trust([...names, 'c.test']), throwsA(isA<CertificateError>()));
+    expect(Directory('${tmp.path}/certs').listSync().whereType<Directory>(), isEmpty, reason: 'no copies left behind');
     // NSS, the library of Firefox, accepts the limited authority.
     Process.runSync('certutil', ['-A', '-d', store, '-n', 'site', '-t', ',,', '-i', '${tmp.path}/certs/site.pem']);
     final check = Process.runSync('certutil', ['-V', '-d', store, '-n', 'site', '-u', 'V']);

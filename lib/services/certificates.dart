@@ -105,26 +105,85 @@ class Certificates {
 
   String get _sharedStore => '$home/.pki/nssdb';
 
-  /// Certificate stores of Firefox and Chrome and of browsers built on them,
-  /// also when installed with Flatpak or Snap. A store may not exist yet.
-  Future<List<String>> _browserStores() async {
-    Future<List<String>> inside(String path) async =>
-        await Directory(path).exists() ? [await for (final e in Directory(path).list()) if (e is Directory) e.path] : [];
+  static const _firefoxFolders = ['.mozilla/firefox', '.config/mozilla/firefox', 'config/mozilla/firefox', '.librewolf', '.waterfox'];
 
-    final homes = [
-      home,
-      ...await inside('$home/.var/app'),
-      for (final snap in await inside('$home/snap')) ...['$snap/common', '$snap/current'],
-    ];
-    return [
-      _sharedStore,
-      for (final h in homes) ...[
-        if (h != home && await Directory('$h/.pki').exists()) '$h/.pki/nssdb',
-        for (final config in ['.mozilla/firefox', '.config/mozilla/firefox', 'config/mozilla/firefox', '.librewolf', '.waterfox'])
-          for (final profile in await inside('$h/$config'))
-            if (await File('$profile/cert9.db').exists()) profile,
-      ],
-    ];
+  Future<List<String>> _firefoxProfiles(String base) async => [
+    for (final folder in _firefoxFolders)
+      if (await Directory('$base/$folder').exists())
+        await for (final profile in Directory('$base/$folder').list())
+          if (await File('${profile.path}/cert9.db').exists()) profile.path,
+  ];
+
+  /// Stores of browsers installed normally. The first may not exist yet.
+  Future<List<String>> _browserStores() async => [_sharedStore, ...await _firefoxProfiles(home)];
+
+  /// Stores of Flatpak and Snap browsers, with the folder each belongs to.
+  Future<List<({String root, String store})>> _sandboxedStores() async => [
+    for (final root in [for (final b in _flatpaks) '$home/.var/app/$b', for (final b in _snaps) '$home/snap/$b'])
+      for (final base in [root, '$root/common', '$root/current'])
+        if (await Directory(base).exists()) ...[
+          if (await Directory('$base/.pki').exists()) (root: root, store: '$base/.pki/nssdb'),
+          for (final profile in await _firefoxProfiles(base)) (root: root, store: profile),
+        ],
+  ];
+
+  static const _flatpaks = [
+    'org.mozilla.firefox', 'io.gitlab.librewolf-community', 'net.waterfox.waterfox', 'com.google.Chrome', 'com.google.ChromeDev', //
+    'org.chromium.Chromium', 'io.github.ungoogled_software.ungoogled_chromium', 'com.microsoft.Edge', 'com.microsoft.EdgeDev',
+    'com.brave.Browser', 'com.vivaldi.Vivaldi', 'com.opera.Opera',
+  ];
+  static const _snaps = ['firefox', 'chromium', 'brave', 'opera', 'vivaldi'];
+
+  /// A sandboxed app controls everything in its store: pkcs11.txt can name a
+  /// library that certutil loads, and links can point to files outside. So
+  /// certutil gets a private copy of the databases alone. Staying in the folder
+  /// while copying both ways keeps the app from swapping it in between.
+  static const _sandboxScript = r'''
+set -eu
+op=$1 root=$(cd -P "$2" && pwd) store=$3 work=$4 name=$5 ca=$6 certutil=$7 libs=$8
+enter() {
+  cd -P "$1"
+  case "$(pwd)/" in "$root"/*) ;; *) echo "$store leads out of $root" >&2; exit 1 ;; esac
+}
+nss() (
+  cd "$work"
+  if [ -n "$libs" ]; then export LD_LIBRARY_PATH="$libs"; fi
+  exec "$certutil" "$@"
+)
+enter "$(dirname "$store")"
+if [ "$op" = trust ]; then mkdir -p "$(basename "$store")"; fi
+enter "$(basename "$store")"
+if [ -e cert9.db ]; then
+  cp -P cert9.db key4.db "$work/"
+  for db in cert9.db key4.db; do
+    if [ -L "$work/$db" ] || [ ! -f "$work/$db" ]; then echo "$store/$db is not a file" >&2; exit 1; fi
+  done
+elif [ "$op" = trust ]; then
+  nss -N -d "sql:$work" --empty-password
+else
+  exit 1
+fi
+if [ "$op" = check ]; then
+  nss -L -d "sql:$work" -n "$name" -a
+  exit
+fi
+if [ -e key4.db ]; then cp "$work/key4.db" "$work/key4.before"; fi
+nss -D -d "sql:$work" -n "$name" 2> /dev/null || true
+nss -A -d "sql:$work" -n "$name" -t C,, -i "$ca"
+if ! cmp -s "$work/key4.db" "$work/key4.before"; then mv -fT "$work/key4.db" key4.db; fi
+mv -fT "$work/cert9.db" cert9.db
+''';
+
+  Future<ProcessResult> _runSandboxed(String op, ({String root, String store}) target) async {
+    final work = await dir.createTemp('store.');
+    try {
+      return await Process.run('/bin/sh', [
+        '-c', _sandboxScript, 'sh', op, target.root, target.store, work.absolute.path, nickname, //
+        File(_path('ca.pem')).absolute.path, tools == null ? 'certutil' : '$tools/certutil', tools ?? '',
+      ]);
+    } finally {
+      await work.delete(recursive: true);
+    }
   }
 
   /// Whether every browser store accepts the certificate for [domains].
@@ -136,6 +195,10 @@ class Certificates {
     try {
       for (final store in stores) {
         final r = await _runCertutil(['-L', '-d', 'sql:$store', '-n', nickname, '-a']);
+        if (r.exitCode != 0 || _body(r.stdout as String) != wanted) return false;
+      }
+      for (final target in await _sandboxedStores()) {
+        final r = await _runSandboxed('check', target);
         if (r.exitCode != 0 || _body(r.stdout as String) != wanted) return false;
       }
     } on ProcessException {
@@ -155,6 +218,9 @@ class Certificates {
       // Replaces an authority left from an earlier installation, if any.
       await _runCertutil(['-D', '-d', 'sql:$store', '-n', nickname]);
       await _certutil(['-A', '-d', 'sql:$store', '-n', nickname, '-t', 'C,,', '-i', _path('ca.pem')]);
+    }
+    for (final target in await _sandboxedStores()) {
+      await _check('certutil', () => _runSandboxed('trust', target));
     }
   }
 
