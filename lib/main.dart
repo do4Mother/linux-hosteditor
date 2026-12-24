@@ -35,7 +35,9 @@ void main() async {
     return;
   }
 
-  final certificates = Certificates.defaultLocation();
+  final certificates = Certificates.defaultLocation(
+    tools: bundledTools(Platform.environment, Platform.resolvedExecutable),
+  );
   final engine = RedirectEngine(
     helper: HelperClient(processFactory: _startHelper),
     proxy: LocalProxy(),

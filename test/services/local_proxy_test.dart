@@ -12,6 +12,7 @@ void main() {
   late ProxyPorts ports;
   late HttpServer dev, reload;
   late HttpClient browser;
+  late bool vite; // Refuses other domains, like Vite.
 
   setUp(() async {
     tmp = Directory.systemTemp.createTempSync('proxy_');
@@ -24,7 +25,17 @@ void main() {
     });
     dev = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     dev.defaultResponseHeaders.clear();
+    vite = false;
     dev.listen((r) async {
+      if (vite && !r.headers.value('host')!.startsWith('localhost:')) {
+        r.response.statusCode = 403;
+        return r.response.close();
+      }
+      if (WebSocketTransformer.isUpgradeRequest(r)) {
+        final ws = await WebSocketTransformer.upgrade(r);
+        ws.add('${r.headers.value('host')} ${r.headers.value('origin')}');
+        return;
+      }
       if (r.uri.path == '/@vite/client') {
         r.response.headers.set('etag', 'x');
         r.response.write('const hmrPort = ${reload.port};');
@@ -72,14 +83,55 @@ void main() {
     return (res, await utf8.decodeStream(res));
   }
 
-  test('passes https requests on as localhost, with the real domain beside it', () async {
+  test('passes https requests on with the real domain', () async {
     final (res, body) = await send('POST', 'https://a.test:${ports.https}/x%20y?q=1', body: 'data');
     expect(res.statusCode, 200);
     expect(json.decode(body), {
-      'host': 'localhost:${dev.port}', 'x-forwarded-host': 'a.test', 'x-forwarded-proto': 'https', //
+      'host': 'a.test:${ports.https}', 'x-forwarded-host': 'a.test', 'x-forwarded-proto': 'https', //
       'x-forwarded-for': null, 'cookie': 'session=1', 'method': 'POST', 'uri': '/x%20y?q=1', 'body': 'data',
     });
+    expect(proxy.seesLocalhost('a.test', dev.port), isFalse);
     expect(res.headers.value('x-frame-options'), isNull, reason: 'adds no headers of its own');
+  });
+
+  test('uses localhost for a dev server that refuses the domain', () async {
+    vite = true;
+    final (res, body) = await send('POST', 'https://a.test:${ports.https}/', body: 'data');
+    expect(res.statusCode, 200);
+    final seen = json.decode(body) as Map<String, dynamic>;
+    expect((seen['host'], seen['x-forwarded-host'], seen['body']), ('localhost:${dev.port}', 'a.test', 'data'));
+    expect(proxy.seesLocalhost('a.test', dev.port), isTrue);
+  });
+
+  test('notices when the dev server starts to accept the domain', () async {
+    vite = true;
+    await send('GET', 'https://a.test:${ports.https}/');
+    vite = false;
+    await Future<void>.delayed(const Duration(seconds: 5));
+    await send('GET', 'https://a.test:${ports.https}/');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final (_, body) = await send('GET', 'https://a.test:${ports.https}/');
+    expect((json.decode(body) as Map)['host'], 'a.test:${ports.https}');
+    expect(proxy.seesLocalhost('a.test', dev.port), isFalse);
+  });
+
+  test('WebSockets of the site get a host and origin that match', () async {
+    final own = 'https://a.test:${ports.https}';
+    Future<String> open(String origin, [String path = '/live']) async {
+      final ws = await WebSocket.connect('wss://a.test:${ports.https}$path', headers: {'origin': origin}, customClient: browser);
+      final seen = await ws.first as String;
+      return seen;
+    }
+
+    final local = 'localhost:${dev.port}';
+    expect(await open(own), 'a.test:${ports.https} $own');
+    expect(await open(own, '/_next/hmr'), '$local http://$local', reason: 'Next.js allows live reload from localhost only');
+    vite = true;
+    await proxy.close();
+    proxy = LocalProxy()..routes = {'a.test': dev.port};
+    ports = await proxy.listen(await certificates.contextFor(['a.test', 'b.test']));
+    expect(await open('https://a.test:${ports.https}'), '$local http://$local');
+    expect(await open('https://evil.test'), '$local https://evil.test', reason: 'other websites stay recognizable');
   });
 
   test('passes http requests, redirects and cookies unchanged', () async {
@@ -153,6 +205,16 @@ void main() {
     final store = 'sql:${tmp.path}/.pki/nssdb';
     final listed = Process.runSync('certutil', ['-L', '-d', store]).stdout as String;
     expect(Certificates.nickname.allMatches(listed), hasLength(1));
+    // Flatpak and Snap browsers have their own stores.
+    final snap = Directory('${tmp.path}/snap/firefox/common/.mozilla/firefox/p')..createSync(recursive: true);
+    Process.runSync('certutil', ['-N', '-d', 'sql:${snap.path}', '--empty-password']);
+    final flatpak = Directory('${tmp.path}/.var/app/com.google.Chrome/.pki')..createSync(recursive: true);
+    expect(await certificates.isTrusted(names), isFalse);
+    await certificates.trust([...names, 'c.test']);
+    expect(await certificates.isTrusted(names), isTrue);
+    for (final s in [snap.path, '${flatpak.path}/nssdb']) {
+      expect(Process.runSync('certutil', ['-L', '-d', 'sql:$s', '-n', Certificates.nickname]).exitCode, 0, reason: s);
+    }
     // NSS, the library of Firefox, accepts the limited authority.
     Process.runSync('certutil', ['-A', '-d', store, '-n', 'site', '-t', ',,', '-i', '${tmp.path}/certs/site.pem']);
     final check = Process.runSync('certutil', ['-V', '-d', store, '-n', 'site', '-u', 'V']);

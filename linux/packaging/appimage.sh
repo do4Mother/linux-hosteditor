@@ -26,6 +26,20 @@ chmod +x "$tools/appimagetool"
 
 mkdir -p "$app/usr/lib/hosteditor"
 cp -r "$root/build/linux/x64/release/bundle/." "$app/usr/lib/hosteditor/"
+
+# certutil, so that users need not install it. NSS loads some of its libraries
+# by name, so ldd does not list them all.
+tools_dir=$app/usr/lib/nss
+certutil=$(command -v certutil)
+install -Dm755 "$certutil" "$tools_dir/certutil"
+nss=$(dirname "$(ldd "$certutil" | awk '$1 == "libnss3.so" { print $3 }')")
+for lib in nss3 nssutil3 smime3 ssl3 plds4 plc4 nspr4 softokn3 freebl3 freeblpriv3; do
+  for dir in "$nss" "$nss/nss"; do
+    if [ -e "$dir/lib$lib.so" ]; then cp -L "$dir/lib$lib.so" "$tools_dir/"; fi
+  done
+done
+cp -L "$(ldd "$tools_dir/libsoftokn3.so" | awk '$1 ~ /^libsqlite3/ { print $3 }')" "$tools_dir/"
+
 install -Dm755 "$root/helper/build/hosteditor-helper" "$app/usr/libexec/hosteditor-helper"
 sed 's|^Exec=.*|Exec=hosteditor|' "$root/linux/packaging/hosteditor.desktop" > "$app/hosteditor.desktop"
 cp "$root/assets/hosteditor-logo.png" "$app/hosteditor.png"

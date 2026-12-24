@@ -1,6 +1,6 @@
 # hosteditor
 
-A Linux desktop app that opens a client's domain from your local dev server with one switch, over `http://` and `https://`. The site's repository needs no changes: Vite sees `localhost`, and the real domain arrives in `X-Forwarded-Host`.
+A Linux desktop app that opens a client's domain from your local dev server with one switch, over `http://` and `https://`. The site's repository needs no changes.
 
 ## How it works
 
@@ -11,9 +11,18 @@ A Linux desktop app that opens a client's domain from your local dev server with
 - `hosteditor-helper` runs as root through `pkexec` while the app is open. It writes that block and copies bytes from ports 80 and 443 to the app. It reads no HTTP.
 - The proxy answers only for domains that are on.
 
+### Which domain your site sees
+
+Your site gets the real domain in the `Host` header, as in production. Some dev servers refuse domains that their config does not list, for example Vite and webpack-dev-server. For those the app sends `Host: localhost:<port>`, so the site still opens, and says so next to the domain. If your site chooses content by its domain, either:
+
+- allow the domain in the dev server config (`server.allowedHosts` in Vite, `devServer.allowedHosts` in webpack), or
+- read `X-Forwarded-Host`, which always has the real domain.
+
+Live reload is tested with Vite, webpack-dev-server and Next.js.
+
 ### HTTPS
 
-The app makes a certificate authority with `openssl` in `~/.config/hosteditor/certs`, readable only by you. Press **Trust certificate** to add it to Chrome and Firefox with `certutil`, then restart the browser. The authority is valid only for the domains in your list and their subdomains, and its key is deleted after it signs. Adding a domain therefore makes a new one, which you trust again. It also expires after about a year. Anyone who gets `site.key` could imitate the domains in your list to your browser, so never share that folder. Browsers installed as Flatpak or Snap keep their own list and need the certificate added by hand.
+The app makes a certificate authority with `openssl` in `~/.config/hosteditor/certs`, readable only by you. Press **Trust certificate** to add it to Chrome and Firefox with `certutil`, then restart the browser. The authority is valid only for the domains in your list and their subdomains, and its key is deleted after it signs. Adding a domain therefore makes a new one, which you trust again. It also expires after about a year. Anyone who gets `site.key` could imitate the domains in your list to your browser, so never share that folder. This includes browsers installed with Flatpak or Snap, once they have been opened. Other programs, such as `curl` and Node, need to be given `~/.config/hosteditor/certs/ca.pem`.
 
 To stop trusting it: `certutil -D -d sql:$HOME/.pki/nssdb -n "Hosteditor local authority"`, the same for your Firefox profile folder, then delete the `certs` folder.
 
@@ -30,7 +39,7 @@ It runs on 64-bit Intel and AMD desktops with glibc 2.35 or newer (Ubuntu 22.04,
 
 Root cannot read inside a running AppImage, so the first start installs the helper as `/usr/local/libexec/hosteditor-helper`, owned by root. That start asks for your password twice: to install the helper and to run it. So does the first start after an update that changes the helper. To remove it: `sudo rm /usr/local/libexec/hosteditor-helper`.
 
-Every merge to the main branch is tested, built and released by `.github/workflows/appimage.yml`. The version is the first two numbers in `pubspec.yaml` plus the build number.
+Every merge to the main branch is tested, built, started on clean Ubuntu, Debian and Fedora systems, and released by `.github/workflows/appimage.yml`. The version is the first two numbers in `pubspec.yaml` plus the build number.
 
 ## Building from source
 
@@ -94,7 +103,8 @@ Tests use temporary files and random ports. They never touch the real `/etc/host
 ## Requirements
 
 - Linux desktop with a polkit authentication agent running in your session. Every mainstream desktop (GNOME, KDE, Cinnamon, XFCE) ships one. Tiling WMs (Hyprland, Sway, i3) usually need `polkit-gnome` or equivalent installed and autostarted.
-- `pkexec` (part of polkit), `openssl`, and `certutil` (package `nss`, `libnss3-tools` or `nss-tools`).
+- `pkexec` (part of polkit) and `openssl`.
+- `certutil` (package `nss`, `libnss3-tools` or `nss-tools`), only without the AppImage, which contains it.
 - Flutter SDK with Linux desktop support enabled.
 - Dart SDK ≥ 3.12.0.
 

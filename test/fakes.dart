@@ -17,6 +17,8 @@ class FakeStore implements HostStore {
 }
 
 class FakeEngine implements RedirectEngine {
+  @override
+  bool seesLocalhost(String domain, int port) => false;
   final applied = <List<String>>[];
   Object? failure;
   Completer<void>? gate;

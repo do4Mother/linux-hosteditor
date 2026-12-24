@@ -20,7 +20,7 @@ void main() {
   late FakeEngine engine;
   late List<String> opened;
 
-  Future<void> open(WidgetTester tester, {List<Host> hosts = saved, bool trusted = true, bool answers = true, Object? failure}) async {
+  Future<void> open(WidgetTester tester, {List<Host> hosts = saved, bool trusted = true, bool answers = true, bool seesLocalhost = false, Object? failure}) async {
     tester.view.physicalSize = const Size(860, 560); // The smallest window the app allows.
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -33,7 +33,7 @@ void main() {
           hostStoreProvider.overrideWithValue(store),
           engineProvider.overrideWithValue(engine),
           certificatesProvider.overrideWithValue(FakeCertificates(trusted: trusted)),
-          portAnswersProvider.overrideWith((ref, port) => Stream.value(answers)),
+          devServerProvider.overrideWith((ref, site) => Stream.value((answers: answers, seesLocalhost: seesLocalhost))),
           openAddressProvider.overrideWithValue((address) async => opened.add(address)),
         ],
         child: const HostEditorApp(),
@@ -122,6 +122,11 @@ void main() {
   testWidgets('says when the dev server is not running', (tester) async {
     await open(tester, answers: false);
     expect(find.text('Nothing is running on port 8080. Start your dev server.'), findsOneWidget);
+  });
+
+  testWidgets('says when the dev server refuses the domain', (tester) async {
+    await open(tester, seesLocalhost: true);
+    expect(find.textContaining('it only accepts localhost'), findsOneWidget);
   });
 
   testWidgets('offers to trust the certificate once', (tester) async {

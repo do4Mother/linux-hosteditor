@@ -44,6 +44,8 @@ class RedirectEngine {
     }
   }
 
+  bool seesLocalhost(String domain, int port) => proxy.seesLocalhost(domain, port);
+
   Future<bool> _hasLeftovers() async {
     try {
       return HostsFileWriter.managedRules(await File(hostsPath).readAsString()).isNotEmpty;

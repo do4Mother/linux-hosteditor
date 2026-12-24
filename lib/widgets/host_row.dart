@@ -15,7 +15,9 @@ class HostRow extends ConsumerWidget {
     final c = AppColors.of(context);
     final on = host.active;
     final sync = ref.watch(syncStatusProvider);
-    final answers = on && host.isLocal ? ref.watch(portAnswersProvider(host.port!)).valueOrNull : null;
+    final server = on && host.isLocal
+        ? ref.watch(devServerProvider((domain: host.hostname, port: host.port!))).valueOrNull
+        : null;
     final weight = on ? FontWeight.w600 : FontWeight.w400;
 
     final (detail, problem) = switch (sync) {
@@ -23,10 +25,14 @@ class HostRow extends ConsumerWidget {
       SyncFailed() => ('Not applied', true),
       Syncing() => ('Applying', false),
       Synced() when !host.isLocal => ('Sent straight there, without the proxy', false),
-      Synced() => switch (answers) {
+      Synced() => switch (server) {
         null => ('Checking port ${host.port}', false),
-        true => ('Dev server is answering', false),
-        false => ('Nothing is running on port ${host.port}. Start your dev server.', true),
+        (answers: true, seesLocalhost: false) => ('Dev server is answering', false),
+        (answers: true, seesLocalhost: true) => (
+          'Dev server is answering, but it only accepts localhost. If your site needs its domain, allow it in the dev server config.',
+          false,
+        ),
+        (answers: false, seesLocalhost: _) => ('Nothing is running on port ${host.port}. Start your dev server.', true),
       },
     };
 

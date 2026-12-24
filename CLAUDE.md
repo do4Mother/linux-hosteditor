@@ -21,6 +21,7 @@ flutter test test/widget_test.dart --name "renders"  # single test by name
 - `main.dart` wires the services together. State lives in `lib/providers/providers.dart`; widgets read it with `ConsumerWidget`.
 - `RedirectEngine.apply(hosts)` makes the computer match the list: proxy, helper ports, hosts file. `HostsNotifier.sync` runs it one at a time and always ends with the latest list.
 - `helper/` runs as root. Keep it small: it writes the hosts block and copies bytes, and must empty the block when its stdin closes. HTTP belongs in `LocalProxy`, without root.
+- `LocalProxy` sends the real domain in `Host`, and `localhost` only to dev servers that refuse it.
 - `LocalProxy` must refuse domains that are off, and must not send `X-Forwarded-For`.
 - Change the major version in `helper/bin/hosteditor_helper.dart` when the app needs a newer helper, and update the check in `HelperClient`.
 

@@ -21,11 +21,16 @@ mv -f "$new" "$2/hosteditor-helper"
 ''';
 
 /// The helper inside the AppImage that [executable] runs from, if any.
-String? bundledHelper(Map<String, String> env, String executable) {
+String? bundledHelper(Map<String, String> env, String executable) => _bundled(env, executable, packagedHelper);
+
+/// `certutil` and its libraries inside that AppImage, if any.
+String? bundledTools(Map<String, String> env, String executable) => _bundled(env, executable, '/usr/lib/nss');
+
+String? _bundled(Map<String, String> env, String executable, String path) {
   final appDir = env['APPDIR'];
   // Any program started from another AppImage inherits APPDIR too.
   if (appDir == null || appDir.isEmpty || !executable.startsWith('$appDir/')) return null;
-  return '$appDir$packagedHelper';
+  return '$appDir$path';
 }
 
 /// A helper that is safe to run as root. Root cannot read a mounted AppImage,

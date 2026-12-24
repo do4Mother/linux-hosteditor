@@ -17,13 +17,17 @@ class Certificates {
 
   final Directory dir;
   final String home;
-  Certificates({required this.dir, required this.home});
 
-  factory Certificates.defaultLocation() {
+  /// Folder with `certutil` and its libraries inside an AppImage, if any.
+  final String? tools;
+  Certificates({required this.dir, required this.home, this.tools});
+
+  factory Certificates.defaultLocation({String? tools}) {
     final home = Platform.environment['HOME']!;
     return Certificates(
       dir: Directory(Platform.environment['HOSTEDITOR_CERT_DIR'] ?? '$home/.config/hosteditor/certs'),
       home: home,
+      tools: tools,
     );
   }
 
@@ -99,18 +103,28 @@ class Certificates {
     ]);
   }
 
-  /// Certificate stores of Chrome (shared by Chromium browsers) and Firefox.
+  String get _sharedStore => '$home/.pki/nssdb';
+
+  /// Certificate stores of Firefox and Chrome and of browsers built on them,
+  /// also when installed with Flatpak or Snap. A store may not exist yet.
   Future<List<String>> _browserStores() async {
-    final stores = <String>[];
-    if (await File('$home/.pki/nssdb/cert9.db').exists()) stores.add('$home/.pki/nssdb');
-    for (final root in ['$home/.mozilla/firefox', '$home/.config/mozilla/firefox']) {
-      final profiles = Directory(root);
-      if (!await profiles.exists()) continue;
-      await for (final p in profiles.list()) {
-        if (await File('${p.path}/cert9.db').exists()) stores.add(p.path);
-      }
-    }
-    return stores;
+    Future<List<String>> inside(String path) async =>
+        await Directory(path).exists() ? [await for (final e in Directory(path).list()) if (e is Directory) e.path] : [];
+
+    final homes = [
+      home,
+      ...await inside('$home/.var/app'),
+      for (final snap in await inside('$home/snap')) ...['$snap/common', '$snap/current'],
+    ];
+    return [
+      _sharedStore,
+      for (final h in homes) ...[
+        if (h != home && await Directory('$h/.pki').exists()) '$h/.pki/nssdb',
+        for (final config in ['.mozilla/firefox', '.config/mozilla/firefox', 'config/mozilla/firefox', '.librewolf', '.waterfox'])
+          for (final profile in await inside('$h/$config'))
+            if (await File('$profile/cert9.db').exists()) profile,
+      ],
+    ];
   }
 
   /// Whether every browser store accepts the certificate for [domains].
@@ -121,44 +135,47 @@ class Certificates {
     final stores = await _browserStores();
     try {
       for (final store in stores) {
-        final r = await Process.run('certutil', ['-L', '-d', 'sql:$store', '-n', nickname, '-a']);
+        final r = await _runCertutil(['-L', '-d', 'sql:$store', '-n', nickname, '-a']);
         if (r.exitCode != 0 || _body(r.stdout as String) != wanted) return false;
       }
     } on ProcessException {
       return false;
     }
-    return stores.isNotEmpty;
+    return true;
   }
 
   Future<void> trust(Iterable<String> domains) async {
     await _prepare(domains);
-    var stores = await _browserStores();
-    if (stores.isEmpty) {
-      final store = '$home/.pki/nssdb';
-      await Directory(store).create(recursive: true);
-      await _certutil(['-N', '-d', 'sql:$store', '--empty-password']);
-      stores = [store];
-    }
+    final stores = await _browserStores();
     for (final store in stores) {
+      if (!await File('$store/cert9.db').exists()) {
+        await Directory(store).create(recursive: true);
+        await _certutil(['-N', '-d', 'sql:$store', '--empty-password']);
+      }
       // Replaces an authority left from an earlier installation, if any.
-      await Process.run('certutil', ['-D', '-d', 'sql:$store', '-n', nickname]);
+      await _runCertutil(['-D', '-d', 'sql:$store', '-n', nickname]);
       await _certutil(['-A', '-d', 'sql:$store', '-n', nickname, '-t', 'C,,', '-i', _path('ca.pem')]);
     }
   }
 
   static String _body(String pem) => pem.replaceAll(RegExp(r'-----[^-]+-----|\s'), '');
 
-  Future<void> _openssl(List<String> args) => _run('openssl', args);
-  Future<void> _certutil(List<String> args) => _run(
+  Future<ProcessResult> _runCertutil(List<String> args) => tools == null
+      ? Process.run('certutil', args)
+      : Process.run('$tools/certutil', args, environment: {'LD_LIBRARY_PATH': tools!});
+
+  Future<void> _certutil(List<String> args) => _check(
     'certutil',
-    args,
+    () => _runCertutil(args),
     missing: 'certutil is not installed. Install the package nss (Arch), libnss3-tools (Debian, Ubuntu) or nss-tools (Fedora).',
   );
+  Future<void> _openssl(List<String> args) => _run('openssl', args);
+  Future<void> _run(String program, List<String> args) => _check(program, () => Process.run(program, args));
 
-  Future<void> _run(String program, List<String> args, {String? missing}) async {
+  Future<void> _check(String program, Future<ProcessResult> Function() run, {String? missing}) async {
     final ProcessResult result;
     try {
-      result = await Process.run(program, args);
+      result = await run();
     } on ProcessException {
       throw CertificateError(missing ?? '$program is not installed.');
     }

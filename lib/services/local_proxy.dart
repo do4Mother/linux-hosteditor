@@ -5,8 +5,10 @@ import 'dart:io';
 typedef ProxyPorts = ({int http, int https});
 
 /// Passes requests for the domains in [routes] to dev servers on this
-/// computer. The dev server sees `Host: localhost:<port>`, which Vite always
-/// accepts, and finds the real domain in `X-Forwarded-Host`.
+/// computer. The dev server sees the real domain in `Host`. Some, such as Vite,
+/// refuse domains that their config does not list. Those get
+/// `Host: localhost:<port>` instead, so that the site opens without editing it.
+/// `X-Forwarded-Host` always has the real domain.
 class LocalProxy {
   /// Domain to dev server port. Every other domain is refused, so that a
   /// website pointing its own name at 127.0.0.1 cannot read the dev server.
@@ -18,6 +20,14 @@ class LocalProxy {
     ..findProxy = ((_) => 'DIRECT');
   HttpServer? _http, _https;
 
+  /// Whether a dev server refuses a domain, by domain and port.
+  final _refusals = <(String, int), ({Future<bool> refused, DateTime at})>{};
+  final _knownRefusals = <(String, int)>{};
+
+  /// Whether the dev server gets `localhost` because it refused [domain]. Known
+  /// once a page was opened.
+  bool seesLocalhost(String domain, int port) => _knownRefusals.contains((domain, port));
+
   /// Vite's live reload port for each dev server port.
   final _reloadPorts = <int, int>{};
 
@@ -27,6 +37,8 @@ class LocalProxy {
     // proxies from X-Forwarded-For would take the address as unknown.
     'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-for',
   };
+  /// Next.js 16 and older versions. It blocks live reload for other domains.
+  static final _nextReload = RegExp(r'/_next/(webpack-)?hmr$');
   static const _viteClient = '/@vite/client';
   static final _reloadPort = RegExp(r'const hmrPort = (\d+);');
 
@@ -74,13 +86,14 @@ class LocalProxy {
     final isViteClient = request.uri.path == _viteClient;
     final HttpClientResponse upstream;
     try {
+      final host = await _hostFor(request, domain, port);
       final out = await _client.open(request.method, 'localhost', port, request.uri.toString());
       out.followRedirects = false;
       out.headers.removeAll(HttpHeaders.acceptEncodingHeader);
       request.headers.forEach((name, values) {
         if (!_hopHeaders.contains(name)) out.headers.set(name, values);
       });
-      _identify(out.headers.set, domain, port, scheme);
+      _identify(out.headers.set, host, domain, scheme);
       if (isViteClient) {
         out.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
         out.headers.removeAll(HttpHeaders.ifNoneMatchHeader);
@@ -90,6 +103,7 @@ class LocalProxy {
       await out.addStream(request);
       upstream = await out.close();
     } on SocketException {
+      _refusals.remove((domain, port));
       return _page(request, HttpStatus.badGateway, 'Nothing is running on port $port', 'Start your dev server, then reload.');
     }
 
@@ -113,10 +127,14 @@ class LocalProxy {
   }
 
   Future<void> _webSocket(HttpRequest request, String domain, int port, String scheme) async {
-    final isLiveReload = (request.headers.value('sec-websocket-protocol') ?? '').startsWith('vite-');
-    final target = isLiveReload ? await _findReloadPort(port) : port;
+    final isVite = (request.headers.value('sec-websocket-protocol') ?? '').startsWith('vite-');
+    // Live reload belongs to the dev server, not to the site.
+    final isLiveReload = isVite || _nextReload.hasMatch(request.uri.path);
+    final target = isVite ? await _findReloadPort(port) : port;
     final Socket upstream;
+    final String host;
     try {
+      host = isLiveReload ? 'localhost:$target' : await _hostFor(request, domain, port);
       upstream = await Socket.connect('localhost', target);
     } on SocketException {
       return _page(request, HttpStatus.badGateway, 'Nothing is running on port $target', 'Start your dev server.');
@@ -126,12 +144,15 @@ class LocalProxy {
     request.headers.forEach((name, values) {
       if (_hopHeaders.contains(name)) return;
       for (final value in values) {
-        add(name, value);
+        // A server that sees localhost also expects its own pages to come from
+        // there. Pages of other websites keep their real origin.
+        final isOwnPage = name == 'origin' && value == '$scheme://${request.headers.value('host')}';
+        add(name, isOwnPage && host == 'localhost:$target' ? 'http://$host' : value);
       }
     });
     add('connection', 'Upgrade');
     add('upgrade', 'websocket');
-    _identify(add, domain, target, scheme);
+    _identify(add, host, domain, scheme);
     upstream.write('$head\r\n');
 
     final browser = await request.response.detachSocket(writeHeaders: false);
@@ -146,8 +167,42 @@ class LocalProxy {
     await Future.wait([copy(browser, upstream), copy(upstream, browser)]);
   }
 
-  void _identify(void Function(String, Object) set, String domain, int port, String scheme) {
-    set('host', 'localhost:$port');
+  /// What to send as `Host`. An answer older than a few seconds is used once
+  /// more while it is checked again, because the config may have changed.
+  Future<String> _hostFor(HttpRequest request, String domain, int port) async {
+    final key = (domain, port), own = request.headers.value('host')!;
+    final known = _refusals[key];
+    if (known == null || DateTime.now().difference(known.at).inSeconds >= 5) {
+      final check = _refuses(own, port);
+      _refusals[key] = (refused: check, at: DateTime.now());
+      unawaited(
+        check.then<void>(
+          (refused) => refused ? _knownRefusals.add(key) : _knownRefusals.remove(key),
+          onError: (_) => _refusals.remove(key),
+        ),
+      );
+      if (known == null) return await check ? 'localhost:$port' : own;
+    }
+    return await known.refused ? 'localhost:$port' : own;
+  }
+
+  /// True if a request fails with [host] and works as localhost.
+  Future<bool> _refuses(String host, int port) async {
+    Future<bool> turnsAway(String host) async {
+      final request = await _client.open('GET', 'localhost', port, '/favicon.ico');
+      request
+        ..followRedirects = false
+        ..headers.set('host', host);
+      final response = await request.close();
+      await response.drain<void>();
+      return const {400, 403, 421}.contains(response.statusCode);
+    }
+
+    return await turnsAway(host) && !await turnsAway('localhost:$port');
+  }
+
+  void _identify(void Function(String, Object) set, String host, String domain, String scheme) {
+    set('host', host);
     set('x-forwarded-host', domain);
     set('x-forwarded-proto', scheme);
   }

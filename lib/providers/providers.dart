@@ -134,17 +134,21 @@ class HostsNotifier extends Notifier<List<Host>?> {
 
 final hostsProvider = NotifierProvider<HostsNotifier, List<Host>?>(HostsNotifier.new);
 
-/// Whether a dev server answers on a port. Checked again every few seconds.
-final portAnswersProvider = StreamProvider.autoDispose.family<bool, int>((ref, port) async* {
+typedef DevServer = ({bool answers, bool seesLocalhost});
+
+/// The dev server behind a domain. Checked again every few seconds.
+final devServerProvider = StreamProvider.autoDispose.family<DevServer, ({String domain, int port})>((ref, site) async* {
   var watching = true;
   ref.onDispose(() => watching = false);
+  final engine = ref.watch(engineProvider);
   while (watching) {
+    var answers = true;
     try {
-      (await Socket.connect('localhost', port, timeout: const Duration(seconds: 1))).destroy();
-      yield true;
+      (await Socket.connect('localhost', site.port, timeout: const Duration(seconds: 1))).destroy();
     } on SocketException {
-      yield false;
+      answers = false;
     }
+    yield (answers: answers, seesLocalhost: engine.seesLocalhost(site.domain, site.port));
     await Future<void>.delayed(const Duration(seconds: 3));
   }
 });

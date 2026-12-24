@@ -8,7 +8,7 @@
 - Closing the app removes every rule, also after a crash. The switches are remembered and applied again at the next start.
 
 **How**
-- The app runs the proxy on two random loopback ports. It sends `Host: localhost:<port>` (so Vite accepts it) and the real domain in `X-Forwarded-Host`. It never sends `X-Forwarded-For`.
+- The app runs the proxy on two random loopback ports. It sends the real domain in `Host` and `X-Forwarded-Host`. If the dev server refuses that domain, `Host` becomes `localhost:<port>`. It never sends `X-Forwarded-For`.
 - Vite's live reload port is rewritten in `/@vite/client`, so its WebSocket also goes through the proxy.
 - The root helper listens on 127.0.0.1:80 and :443 and only copies bytes to the app's ports. It reads no HTTP. When its stdin closes it empties the managed block and exits.
 - The proxy answers only for domains that are on, so other websites cannot reach the dev server through it.
