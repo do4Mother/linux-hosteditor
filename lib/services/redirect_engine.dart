@@ -29,7 +29,7 @@ class RedirectEngine {
 
     proxy.routes = routes;
     if (routes.isNotEmpty) {
-      final names = [for (final h in hosts) if (h.isLocal) h.hostname]..sort();
+      final names = localDomains(hosts);
       if (_ports == null || _certifiedNames != names.join(' ')) {
         _ports = await proxy.listen(await certificates.contextFor(names));
         _certifiedNames = names.join(' ');
@@ -53,6 +53,9 @@ class RedirectEngine {
   }
 }
 
+/// The domains that need a certificate, on or off.
+List<String> localDomains(List<Host> hosts) => [for (final h in hosts) if (h.isLocal) h.hostname]..sort();
+
 /// What went wrong and what to do about it.
 String describeFailure(Object error) => switch (error) {
   HelperError(code: 'port_unavailable', :final message) =>
@@ -60,6 +63,7 @@ String describeFailure(Object error) => switch (error) {
   HelperError(code: 'helper_died') => 'The admin password was not accepted, so nothing was changed.',
   HelperError(code: 'timeout') => 'The admin password was not entered in time.',
   HelperError(code: 'helper_outdated') => 'An older hosteditor helper is installed. Install this version again.',
+  HelperError(code: 'install_failed', :final message) => 'The admin helper could not be installed: $message',
   HelperError(:final message) => 'The admin helper reported: $message',
   CertificateError(:final message) => message,
   ProcessException(:final executable) => '$executable is not installed.',

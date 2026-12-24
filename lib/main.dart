@@ -68,8 +68,9 @@ Future<bool> _isOnlyInstance(String path) async {
 
 Future<Process> _startHelper() async {
   final env = Platform.environment;
-  final helper = env['HOSTEDITOR_HELPER_PATH'] ?? await locateHelper(env, Platform.resolvedExecutable);
+  final override = env['HOSTEDITOR_HELPER_PATH'];
+  final bundled = bundledHelper(env, Platform.resolvedExecutable);
   // For development against a scratch hosts file: no root, no password.
-  if (env['HOSTEDITOR_HELPER_DIRECT'] == '1') return Process.start(helper, const []);
-  return Process.start('pkexec', [helper]);
+  if (env['HOSTEDITOR_HELPER_DIRECT'] == '1') return Process.start(override ?? bundled ?? packagedHelper, const []);
+  return Process.start('pkexec', [override ?? await locateHelper(bundled)]);
 }

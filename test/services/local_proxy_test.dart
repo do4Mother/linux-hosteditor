@@ -117,23 +117,45 @@ void main() {
     await ws.close();
   });
 
-  test('keeps certificates until the domains change', () async {
+  test('renews certificates only when a new domain needs it', () async {
     final site = File('${tmp.path}/certs/site.pem');
     final before = site.readAsStringSync();
     await certificates.contextFor(['b.test', 'a.test']);
+    await certificates.contextFor(['a.test']);
     expect(site.readAsStringSync(), before);
     await certificates.contextFor(['a.test', 'c.test']);
     expect(site.readAsStringSync(), isNot(before));
-    expect(File('${tmp.path}/certs').parent.existsSync(), isTrue);
     expect(FileStat.statSync('${tmp.path}/certs').modeString(), 'rwx------');
   });
 
-  test('trust adds the authority to the browser store of this home only', () async {
-    expect(await certificates.isTrusted(), isFalse);
-    await certificates.trust();
-    expect(await certificates.isTrusted(), isTrue);
-    await certificates.trust();
-    expect(await certificates.isTrusted(), isTrue);
-    expect(File('${tmp.path}/.pki/nssdb/cert9.db').existsSync(), isTrue);
+  test('the authority is limited to the domains and keeps no key', () async {
+    final certs = '${tmp.path}/certs';
+    expect(File('$certs/ca.key').existsSync(), isFalse);
+    final text = Process.runSync('openssl', ['x509', '-in', '$certs/ca.pem', '-noout', '-text']).stdout as String;
+    expect(text, matches(RegExp(r'Name Constraints: critical\s+Permitted:\s+DNS:a\.test\s+DNS:b\.test\s')));
+    // An authority from version 2.0, which could sign for any website.
+    File('$certs/ca.key').writeAsStringSync('old');
+    final before = File('$certs/ca.pem').readAsStringSync();
+    await certificates.contextFor(['a.test']);
+    expect(File('$certs/ca.key').existsSync(), isFalse);
+    expect(File('$certs/ca.pem').readAsStringSync(), isNot(before));
+  });
+
+  test('browsers must trust again after a new domain, and only the new authority', () async {
+    final names = ['a.test', 'b.test'];
+    expect(await certificates.isTrusted(names), isFalse);
+    await certificates.trust(names);
+    expect(await certificates.isTrusted(names), isTrue);
+    expect(await certificates.isTrusted(['a.test']), isTrue);
+    expect(await certificates.isTrusted([...names, 'c.test']), isFalse);
+    await certificates.trust([...names, 'c.test']);
+    expect(await certificates.isTrusted([...names, 'c.test']), isTrue);
+    final store = 'sql:${tmp.path}/.pki/nssdb';
+    final listed = Process.runSync('certutil', ['-L', '-d', store]).stdout as String;
+    expect(Certificates.nickname.allMatches(listed), hasLength(1));
+    // NSS, the library of Firefox, accepts the limited authority.
+    Process.runSync('certutil', ['-A', '-d', store, '-n', 'site', '-t', ',,', '-i', '${tmp.path}/certs/site.pem']);
+    final check = Process.runSync('certutil', ['-V', '-d', store, '-n', 'site', '-u', 'V']);
+    expect(check.stdout, contains('certificate is valid'), reason: '${check.stderr}');
   }, skip: Process.runSync('sh', ['-c', 'command -v certutil']).exitCode != 0 ? 'certutil is not installed' : false);
 }

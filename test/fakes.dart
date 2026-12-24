@@ -35,9 +35,9 @@ class FakeCertificates implements Certificates {
   bool trusted;
   FakeCertificates({this.trusted = true});
   @override
-  Future<bool> isTrusted() async => trusted;
+  Future<bool> isTrusted(Iterable<String> domains) async => trusted;
   @override
-  Future<void> trust() async => trusted = true;
+  Future<void> trust(Iterable<String> domains) async => trusted = true;
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

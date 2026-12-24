@@ -149,7 +149,11 @@ final portAnswersProvider = StreamProvider.autoDispose.family<bool, int>((ref, p
   }
 });
 
-final certificateTrustedProvider = FutureProvider<bool>((ref) => ref.watch(certificatesProvider).isTrusted());
+final certificateTrustedProvider = FutureProvider<bool>((ref) {
+  // Joined, so that switching a domain on or off does not check again.
+  final domains = ref.watch(hostsProvider.select((hosts) => localDomains(hosts ?? const []).join(' ')));
+  return ref.watch(certificatesProvider).isTrusted(domains.split(' '));
+});
 
 /// Opens an address in the default browser.
 final openAddressProvider = Provider<Future<void> Function(String)>(

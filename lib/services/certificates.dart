@@ -9,8 +9,9 @@ class CertificateError implements Exception {
   String toString() => message;
 }
 
-/// A certificate authority that exists only on this computer, and the site
-/// certificate it signs for the saved domains.
+/// The site certificate for the saved domains, and the authority that browsers
+/// trust for it. The authority is limited to those domains, and its key is
+/// deleted once it has signed, so new domains need a new authority.
 class Certificates {
   static const nickname = 'Hosteditor local authority';
 
@@ -29,34 +30,59 @@ class Certificates {
   String _path(String name) => '${dir.path}/$name';
 
   Future<SecurityContext> contextFor(Iterable<String> domains) async {
-    final names = domains.where(isValidHostname).toSet().toList()..sort();
-    await _ensureAuthority();
-    final record = File(_path('site.names'));
-    final fresh =
-        await record.exists() &&
-        await record.readAsString() == names.join('\n') &&
-        DateTime.now().difference(await record.lastModified()).inDays < 300;
-    if (!fresh) await _signSite(names, record);
+    await _prepare(domains);
     return SecurityContext()
       ..useCertificateChain(_path('site.pem'))
       ..usePrivateKey(_path('site.key'));
   }
 
-  Future<void> _ensureAuthority() async {
-    if (await File(_path('ca.pem')).exists() && await File(_path('ca.key')).exists()) return;
+  Future<void> _last = Future.value();
+
+  /// Makes new certificates if the current ones do not cover [domains]. One run
+  /// at a time, because the proxy and the trust button both need them.
+  Future<void> _prepare(Iterable<String> domains) =>
+      _last = _last.catchError((_) {}).then((_) => _renewUnlessCurrent(domains));
+
+  Future<bool> _isCurrent(Iterable<String> domains) async {
+    final record = File(_path('site.names'));
+    // Versions before 2.1 kept a key that could sign for any website.
+    if (!await record.exists() || await File(_path('ca.key')).exists()) return false;
+    final covered = (await record.readAsString()).split('\n').toSet();
+    return covered.containsAll(domains.where(isValidHostname)) &&
+        DateTime.now().difference(await record.lastModified()).inDays < 300;
+  }
+
+  Future<void> _renewUnlessCurrent(Iterable<String> domains) async {
+    if (await _isCurrent(domains)) return;
+    final names = domains.where(isValidHostname).toSet().toList()..sort();
+    final record = File(_path('site.names'));
+    if (await record.exists()) await record.delete();
     await dir.create(recursive: true);
     await _run('chmod', ['700', dir.path]);
+    try {
+      await _createAuthority(names);
+      await _signSite(names);
+    } finally {
+      // Without its key the authority can never sign anything else.
+      final key = File(_path('ca.key'));
+      if (await key.exists()) await key.delete();
+    }
+    await record.writeAsString(names.join('\n'));
+  }
+
+  Future<void> _createAuthority(List<String> names) async {
     await File(_path('ca.cnf')).writeAsString(
       '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=$nickname\n'
-      '[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n',
+      '[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n'
+      'nameConstraints=critical,${names.map((n) => 'permitted;DNS:$n').join(',')}\n',
     );
     await _openssl([
-      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '3650', //
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '397', //
       '-config', _path('ca.cnf'), '-keyout', _path('ca.key'), '-out', _path('ca.pem'),
     ]);
   }
 
-  Future<void> _signSite(List<String> names, File record) async {
+  Future<void> _signSite(List<String> names) async {
     await File(_path('site.cnf')).writeAsString(
       '[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=Hosteditor\n'
       '[ext]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n'
@@ -71,7 +97,6 @@ class Certificates {
       '-set_serial', '0x${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}',
       '-extfile', _path('site.cnf'), '-extensions', 'ext', '-out', _path('site.pem'),
     ]);
-    await record.writeAsString(names.join('\n'));
   }
 
   /// Certificate stores of Chrome (shared by Chromium browsers) and Firefox.
@@ -88,9 +113,10 @@ class Certificates {
     return stores;
   }
 
-  Future<bool> isTrusted() async {
+  /// Whether every browser store accepts the certificate for [domains].
+  Future<bool> isTrusted(Iterable<String> domains) async {
     final authority = File(_path('ca.pem'));
-    if (!await authority.exists()) return false;
+    if (!await _isCurrent(domains) || !await authority.exists()) return false;
     final wanted = _body(await authority.readAsString());
     final stores = await _browserStores();
     try {
@@ -104,8 +130,8 @@ class Certificates {
     return stores.isNotEmpty;
   }
 
-  Future<void> trust() async {
-    await _ensureAuthority();
+  Future<void> trust(Iterable<String> domains) async {
+    await _prepare(domains);
     var stores = await _browserStores();
     if (stores.isEmpty) {
       final store = '$home/.pki/nssdb';

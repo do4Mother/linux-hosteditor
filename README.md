@@ -13,7 +13,7 @@ A Linux desktop app that opens a client's domain from your local dev server with
 
 ### HTTPS
 
-The app makes a certificate authority with `openssl` in `~/.config/hosteditor/certs`, readable only by you. Press **Trust certificate** to add it to Chrome and Firefox with `certutil`, then restart the browser. Anyone who gets `ca.key` could imitate websites to your browser, so never share that folder. Browsers installed as Flatpak or Snap keep their own list and need the certificate added by hand.
+The app makes a certificate authority with `openssl` in `~/.config/hosteditor/certs`, readable only by you. Press **Trust certificate** to add it to Chrome and Firefox with `certutil`, then restart the browser. The authority is valid only for the domains in your list and their subdomains, and its key is deleted after it signs. Adding a domain therefore makes a new one, which you trust again. It also expires after about a year. Anyone who gets `site.key` could imitate the domains in your list to your browser, so never share that folder. Browsers installed as Flatpak or Snap keep their own list and need the certificate added by hand.
 
 To stop trusting it: `certutil -D -d sql:$HOME/.pki/nssdb -n "Hosteditor local authority"`, the same for your Firefox profile folder, then delete the `certs` folder.
 
@@ -28,7 +28,7 @@ chmod +x hosteditor-x86_64.AppImage
 
 It runs on 64-bit Intel and AMD desktops with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, current Arch) that have GTK 3, FUSE and the programs under [Requirements](#requirements). It does not run on Alpine, and NixOS needs `appimage-run`.
 
-Root cannot read inside a running AppImage, so the app copies its helper to `~/.local/share/hosteditor/` at each start and asks for your password to run it from there. A program already running as you could replace that copy. `make install` keeps the helper owned by root instead.
+Root cannot read inside a running AppImage, so the first start installs the helper as `/usr/local/libexec/hosteditor-helper`, owned by root. That start asks for your password twice: to install the helper and to run it. So does the first start after an update that changes the helper. To remove it: `sudo rm /usr/local/libexec/hosteditor-helper`.
 
 Every merge to the main branch is tested, built and released by `.github/workflows/appimage.yml`. The version is the first two numbers in `pubspec.yaml` plus the build number.
 

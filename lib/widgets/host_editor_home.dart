@@ -29,7 +29,7 @@ class HostEditorHome extends ConsumerWidget {
   Future<void> _trust(WidgetRef ref) async {
     final notice = ref.read(noticeProvider.notifier);
     try {
-      await ref.read(certificatesProvider).trust();
+      await ref.read(certificatesProvider).trust(localDomains(ref.read(hostsProvider) ?? const []));
       notice.state = (text: 'Certificate trusted. Restart your browser to use it.', undo: null);
     } catch (e) {
       notice.state = (text: describeFailure(e), undo: null);
@@ -95,7 +95,7 @@ class HostEditorHome extends ConsumerWidget {
           if (trusted == false && hosts.any((h) => h.isLocal))
             _Banner(
               title: 'Your browser does not trust the local certificate yet',
-              body: 'Until it does, https addresses show a warning. The certificate and its key stay on this computer.',
+              body: 'Until it does, https addresses show a warning. It works only for the domains in this list, so a new domain needs it again.',
               color: c.edge,
               action: 'Trust certificate',
               onAction: () => _trust(ref),
@@ -137,7 +137,7 @@ class HostEditorHome extends ConsumerWidget {
   static (String, String) _summary(List<Host> hosts, SyncStatus sync, int local, int remote) {
     String domains(int n, String one, String many) => '$n ${n == 1 ? 'domain $one' : 'domains $many'}';
     if (hosts.isEmpty) return ('No domains yet', 'Your hosts file has not been changed.');
-    if (sync is Syncing) return ('Applying your changes', 'You may be asked for your admin password.');
+    if (sync is Syncing) return ('Applying your changes', 'You may be asked for your admin password, and twice the first time.');
     if (sync is SyncFailed) return ('Something needs your attention', 'The switches below may not match your computer.');
     return (
       local == 0 ? 'No domain opens your local site' : '${domains(local, 'opens', 'open')} your local site',
