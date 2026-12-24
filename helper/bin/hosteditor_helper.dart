@@ -4,8 +4,9 @@ import 'dart:io';
 import 'package:hosteditor_helper/atomic_writer.dart';
 import 'package:hosteditor_helper/host_line_validator.dart';
 import 'package:hosteditor_helper/marker_block.dart';
+import 'package:hosteditor_helper/port_forwarder.dart';
 
-const _version = '1.0.0';
+const _version = '2.0.0';
 
 Future<void> main() async {
   final targetPath = Platform.environment['HOSTEDITOR_TARGET_HOSTS'] ?? '/etc/hosts';
@@ -14,6 +15,29 @@ Future<void> main() async {
 
   final writer = AtomicWriter(targetPath: targetPath, backupsDir: backupsDir);
   writer.cleanupStaleTmp();
+
+  final forwarder = PortForwarder();
+  final httpPort = _portFromEnv('HOSTEDITOR_HTTP_PORT', 80);
+  final httpsPort = _portFromEnv('HOSTEDITOR_HTTPS_PORT', 443);
+
+  // The rules live only as long as the app: empty the block when it goes away.
+  Never shutDown() {
+    try {
+      final file = File(targetPath);
+      final existing = file.existsSync() ? file.readAsStringSync() : '';
+      if (MarkerBlock.body(existing).trim().isNotEmpty) {
+        writer.write(MarkerBlock.replace(existing, ''));
+      }
+    } catch (e) {
+      stderr.writeln('could not clean $targetPath: $e');
+      exit(1);
+    }
+    exit(0);
+  }
+
+  for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint, ProcessSignal.sighup]) {
+    signal.watch().listen((_) => shutDown());
+  }
 
   await for (final line
       in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
@@ -57,10 +81,27 @@ Future<void> main() async {
           final next = MarkerBlock.replace(existing, body);
           final backup = writer.write(next);
           stdout.writeln(json.encode({'ok': true, 'backup': backup}));
+        case 'forward':
+          final http = req['http'], https = req['https'];
+          if (http is! int || https is! int) {
+            throw const FormatException('http and https must be port numbers');
+          }
+          for (final (listen, target) in [(httpPort, http), (httpsPort, https)]) {
+            try {
+              await forwarder.forward(listen, target);
+            } on SocketException catch (e) {
+              await forwarder.close();
+              throw _PortError(listen, e);
+            }
+          }
+          stdout.writeln(json.encode({'ok': true}));
+        case 'unforward':
+          await forwarder.close();
+          stdout.writeln(json.encode({'ok': true}));
         case 'quit':
           stdout.writeln(json.encode({'ok': true}));
           await stdout.flush();
-          exit(0);
+          shutDown();
         default:
           stdout.writeln(json.encode({
             'ok': false,
@@ -68,6 +109,8 @@ Future<void> main() async {
             'code': 'bad_request',
           }));
       }
+    } on _PortError catch (e) {
+      stdout.writeln(json.encode({'ok': false, 'error': '${e.port}', 'code': 'port_unavailable'}));
     } catch (e) {
       stdout.writeln(json.encode({
         'ok': false,
@@ -75,9 +118,22 @@ Future<void> main() async {
         'code': 'io_error',
       }));
     }
-    await stdout.flush();
+    try {
+      await stdout.flush();
+    } catch (_) {
+      break;
+    }
   }
+  shutDown();
 }
+
+class _PortError implements Exception {
+  final int port;
+  final SocketException cause;
+  const _PortError(this.port, this.cause);
+}
+
+int _portFromEnv(String name, int fallback) => int.tryParse(Platform.environment[name] ?? '') ?? fallback;
 
 Directory _resolveBackupsDir() {
   final uidStr = Platform.environment['PKEXEC_UID'];

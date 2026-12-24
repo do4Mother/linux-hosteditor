@@ -21,6 +21,11 @@ class HostStore {
     final raw = await f.readAsString();
     if (raw.trim().isEmpty) return [];
     final list = (json.decode(raw) as List).cast<Map<String, dynamic>>();
+    if (list.any((h) => !h.containsKey('port'))) {
+      // Saving drops version 1 fields (environment, note), so keep a copy.
+      final backup = File('$path.v1.bak');
+      if (!await backup.exists()) await f.copy(backup.path);
+    }
     return list.map(Host.fromJson).toList();
   }
 

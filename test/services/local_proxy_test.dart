@@ -1,0 +1,139 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hosteditor/services/certificates.dart';
+import 'package:hosteditor/services/local_proxy.dart';
+
+void main() {
+  late Directory tmp;
+  late Certificates certificates;
+  late LocalProxy proxy;
+  late ProxyPorts ports;
+  late HttpServer dev, reload;
+  late HttpClient browser;
+
+  setUp(() async {
+    tmp = Directory.systemTemp.createTempSync('proxy_');
+    certificates = Certificates(dir: Directory('${tmp.path}/certs'), home: tmp.path);
+    reload = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    reload.listen((r) async {
+      final ws = await WebSocketTransformer.upgrade(r, protocolSelector: (p) => p.first);
+      ws.add('${r.headers.value('host')} ${r.uri.query}');
+      ws.listen((m) => ws.add('echo $m'));
+    });
+    dev = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    dev.defaultResponseHeaders.clear();
+    dev.listen((r) async {
+      if (r.uri.path == '/@vite/client') {
+        r.response.headers.set('etag', 'x');
+        r.response.write('const hmrPort = ${reload.port};');
+      } else if (r.uri.path == '/redirect') {
+        r.response.statusCode = 302;
+        r.response.headers.set('location', '/next');
+        r.response.headers.add('set-cookie', 'a=1');
+        r.response.headers.add('set-cookie', 'b=2');
+      } else {
+        final names = ['host', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-for', 'cookie'];
+        r.response.write(json.encode({
+          for (final n in names) n: r.headers.value(n),
+          'method': r.method,
+          'uri': '${r.uri}',
+          'body': await utf8.decodeStream(r),
+        }));
+      }
+      await r.response.close();
+    });
+    proxy = LocalProxy()..routes = {'a.test': dev.port};
+    ports = await proxy.listen(await certificates.contextFor(['a.test', 'b.test']));
+    final trust = SecurityContext(withTrustedRoots: false)..setTrustedCertificates('${tmp.path}/certs/ca.pem');
+    // Resolve every name to the proxy, but verify certificates for real.
+    browser = HttpClient(context: trust)
+      ..connectionFactory = (uri, _, _) async {
+        if (uri.scheme != 'https') return Socket.startConnect('127.0.0.1', uri.port);
+        final raw = await Socket.connect('127.0.0.1', uri.port);
+        return ConnectionTask.fromSocket(SecureSocket.secure(raw, host: uri.host, context: trust), raw.destroy);
+      };
+  });
+  tearDown(() async {
+    browser.close(force: true);
+    await proxy.close();
+    await dev.close(force: true);
+    await reload.close(force: true);
+    tmp.deleteSync(recursive: true);
+  });
+
+  Future<(HttpClientResponse, String)> send(String method, String url, {String? body}) async {
+    final r = await browser.openUrl(method, Uri.parse(url));
+    r.followRedirects = false;
+    r.headers.set('cookie', 'session=1');
+    if (body != null) r.write(body);
+    final res = await r.close();
+    return (res, await utf8.decodeStream(res));
+  }
+
+  test('passes https requests on as localhost, with the real domain beside it', () async {
+    final (res, body) = await send('POST', 'https://a.test:${ports.https}/x%20y?q=1', body: 'data');
+    expect(res.statusCode, 200);
+    expect(json.decode(body), {
+      'host': 'localhost:${dev.port}', 'x-forwarded-host': 'a.test', 'x-forwarded-proto': 'https', //
+      'x-forwarded-for': null, 'cookie': 'session=1', 'method': 'POST', 'uri': '/x%20y?q=1', 'body': 'data',
+    });
+    expect(res.headers.value('x-frame-options'), isNull, reason: 'adds no headers of its own');
+  });
+
+  test('passes http requests, redirects and cookies unchanged', () async {
+    final (res, _) = await send('GET', 'http://a.test:${ports.http}/redirect');
+    expect((res.statusCode, res.headers.value('location')), (302, '/next'));
+    expect(res.headers['set-cookie'], ['a=1', 'b=2']);
+  });
+
+  test('refuses domains that are off', () async {
+    final (res, body) = await send('GET', 'http://evil.test:${ports.http}/');
+    expect(res.statusCode, HttpStatus.misdirectedRequest);
+    expect(body, contains('This domain is off'));
+  });
+
+  test('says so when no dev server is running', () async {
+    await dev.close(force: true);
+    final (res, body) = await send('GET', 'http://a.test:${ports.http}/');
+    expect(res.statusCode, HttpStatus.badGateway);
+    expect(body, contains('Nothing is running on port'));
+  });
+
+  test('sends live reload through the page address', () async {
+    final (res, body) = await send('GET', 'https://a.test:${ports.https}/@vite/client');
+    expect(body, 'const hmrPort = ${ports.https};');
+    expect(res.headers.value('etag'), isNull);
+  });
+
+  test('live reload works even if this proxy never served the Vite client', () async {
+    final ws = await WebSocket.connect('wss://a.test:${ports.https}/?token=t', protocols: ['vite-hmr'], customClient: browser);
+    final messages = ws.asBroadcastStream();
+    expect(await messages.first, 'localhost:${reload.port} token=t');
+    final echo = messages.first;
+    ws.add('hi');
+    expect(await echo, 'echo hi');
+    await ws.close();
+  });
+
+  test('keeps certificates until the domains change', () async {
+    final site = File('${tmp.path}/certs/site.pem');
+    final before = site.readAsStringSync();
+    await certificates.contextFor(['b.test', 'a.test']);
+    expect(site.readAsStringSync(), before);
+    await certificates.contextFor(['a.test', 'c.test']);
+    expect(site.readAsStringSync(), isNot(before));
+    expect(File('${tmp.path}/certs').parent.existsSync(), isTrue);
+    expect(FileStat.statSync('${tmp.path}/certs').modeString(), 'rwx------');
+  });
+
+  test('trust adds the authority to the browser store of this home only', () async {
+    expect(await certificates.isTrusted(), isFalse);
+    await certificates.trust();
+    expect(await certificates.isTrusted(), isTrue);
+    await certificates.trust();
+    expect(await certificates.isTrusted(), isTrue);
+    expect(File('${tmp.path}/.pki/nssdb/cert9.db').existsSync(), isTrue);
+  }, skip: Process.runSync('sh', ['-c', 'command -v certutil']).exitCode != 0 ? 'certutil is not installed' : false);
+}

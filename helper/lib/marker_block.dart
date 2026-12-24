@@ -4,6 +4,14 @@ class MarkerBlock {
   static final _begin = RegExp(r'^# BEGIN hosteditor.*$', multiLine: true);
   static final _end = RegExp(r'^# END hosteditor.*$', multiLine: true);
 
+  /// The lines currently between the markers, or an empty string.
+  static String body(String fileContent) {
+    final begin = _begin.firstMatch(fileContent);
+    final end = _end.firstMatch(fileContent);
+    if (begin == null || end == null || end.start < begin.end) return '';
+    return fileContent.substring(begin.end, end.start);
+  }
+
   static String replace(String fileContent, String blockBody) {
     final beginMatch = _begin.firstMatch(fileContent);
     final endMatch = _end.firstMatch(fileContent);

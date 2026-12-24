@@ -4,14 +4,17 @@ BUILDDIR := $(ROOT)/build/linux/x64/release/bundle
 HELPER_BIN := $(ROOT)/helper/build/hosteditor-helper
 APPDIR := $(DESTDIR)$(PREFIX)/lib/hosteditor
 
-.PHONY: build install uninstall clean
+.PHONY: build appimage install uninstall clean
 
 build:
 	# Workaround: flutter build linux expects build/native_assets/linux/ to
 	# exist even when the project has no native asset deps. Pre-create it.
 	mkdir -p $(ROOT)/build/native_assets/linux
-	cd $(ROOT) && flutter build linux --release
+	cd $(ROOT) && flutter build linux --release $(if $(VERSION),--build-name=$(VERSION))
 	cd $(ROOT)/helper && dart pub get && mkdir -p build && dart compile exe bin/hosteditor_helper.dart -o build/hosteditor-helper
+
+appimage: build
+	./appimage.sh
 
 install:
 	# Install the entire Flutter bundle (binary + data/ + lib/) into one

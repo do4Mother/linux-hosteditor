@@ -1,150 +1,136 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/host.dart';
-import '../models/ping.dart';
+import '../providers/providers.dart';
 import '../theme/app_colors.dart';
-import 'dot.dart';
-import 'env_chip.dart';
-import 'host_checkbox.dart';
-import 'icon_btn.dart';
-import 'm3_switch.dart';
-import 'ping_result.dart';
 
-class HostRow extends StatelessWidget {
+class HostRow extends ConsumerWidget {
   final Host host;
-  final bool selected;
-  final Ping? ping;
-  final VoidCallback onTap;
-  final VoidCallback onToggleSelect;
-  final VoidCallback onToggleHost;
-  final VoidCallback onPing;
-  final void Function(RelativeRect pos) onMenu;
-  const HostRow({
-    super.key,
-    required this.host,
-    required this.selected,
-    required this.ping,
-    required this.onTap,
-    required this.onToggleSelect,
-    required this.onToggleHost,
-    required this.onPing,
-    required this.onMenu,
-  });
+  final VoidCallback onEdit;
+  const HostRow({super.key, required this.host, required this.onEdit});
 
   @override
-  Widget build(BuildContext context) {
-    final opacity = host.active ? 1.0 : 0.55;
-    final bg = selected ? const Color(0x14D0BCFF) : Colors.transparent;
-    return Material(
-      color: bg,
-      child: InkWell(
-        onTap: onTap,
-        hoverColor: const Color(0x0AE6E0E9),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 80),
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              SizedBox(
-                width: 48,
-                child: Center(
-                  child: HostCheckbox(checked: selected, onChanged: (_) => onToggleSelect()),
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Opacity(
-                  opacity: opacity,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            host.hostname,
-                            style: mono.copyWith(fontSize: 15, fontWeight: FontWeight.w500, color: AppColors.onSurface, letterSpacing: 0.1),
-                          ),
-                          const SizedBox(width: 10),
-                          const Icon(Icons.arrow_forward, size: 16, color: AppColors.onSurfaceVariant),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Text(
-                              host.target,
-                              style: mono.copyWith(fontSize: 13, color: AppColors.onSurfaceVariant),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          if (host.note.isNotEmpty)
-                            Text(host.note, style: const TextStyle(fontSize: 12, color: AppColors.onSurfaceVariant))
-                          else
-                            const Text(
-                              'No description',
-                              style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic, color: AppColors.onSurfaceVariant),
-                            ),
-                          const SizedBox(width: 12),
-                          const Dot(color: AppColors.onSurfaceVariant, size: 3),
-                          const SizedBox(width: 12),
-                          Text('Updated ${host.updated}', style: const TextStyle(fontSize: 12, color: AppColors.onSurfaceVariant)),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 16),
-              SizedBox(
-                width: 72,
-                child: Align(alignment: Alignment.centerRight, child: EnvChip(host.env)),
-              ),
-              const SizedBox(width: 16),
-              SizedBox(
-                width: 80,
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: ping == null ? IconBtn(icon: Icons.network_ping, onTap: onPing, tooltip: 'Test connection') : PingResult(ping: ping!),
-                ),
-              ),
-              const SizedBox(width: 16),
-              SizedBox(
-                width: 60,
-                child: Center(
-                  child: M3Switch(on: host.active, onChanged: (_) => onToggleHost()),
-                ),
-              ),
-              const SizedBox(width: 16),
-              SizedBox(
-                width: 40,
-                child: Center(
-                  child: Builder(
-                    builder: (ctx) => IconBtn(
-                      icon: Icons.more_vert,
-                      onTap: () {
-                        final box = ctx.findRenderObject() as RenderBox;
-                        final overlay = Overlay.of(ctx).context.findRenderObject() as RenderBox;
-                        final pos = RelativeRect.fromRect(
-                          Rect.fromPoints(
-                            box.localToGlobal(Offset.zero, ancestor: overlay),
-                            box.localToGlobal(box.size.bottomRight(Offset.zero), ancestor: overlay),
-                          ),
-                          Offset.zero & overlay.size,
-                        );
-                        onMenu(pos);
-                      },
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = AppColors.of(context);
+    final on = host.active;
+    final sync = ref.watch(syncStatusProvider);
+    final answers = on && host.isLocal ? ref.watch(portAnswersProvider(host.port!)).valueOrNull : null;
+    final weight = on ? FontWeight.w600 : FontWeight.w400;
+
+    final (detail, problem) = switch (sync) {
+      _ when !on => (null, false),
+      SyncFailed() => ('Not applied', true),
+      Syncing() => ('Applying', false),
+      Synced() when !host.isLocal => ('Sent straight there, without the proxy', false),
+      Synced() => switch (answers) {
+        null => ('Checking port ${host.port}', false),
+        true => ('Dev server is answering', false),
+        false => ('Nothing is running on port ${host.port}. Start your dev server.', true),
+      },
+    };
+
+    return Container(
+      decoration: BoxDecoration(
+        color: on ? c.panel : null,
+        border: Border(top: BorderSide(color: c.rule)),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 10),
+      child: Row(
+        children: [
+          Semantics(
+            label: 'Redirect ${host.hostname}',
+            child: Switch(value: on, onChanged: (_) => ref.read(hostsProvider.notifier).toggle(host)),
+          ),
+          const SizedBox(width: 20),
+          Expanded(
+            flex: 4,
+            child: Text(host.hostname, style: TextStyle(fontFamily: monoFamily, fontSize: 17, fontWeight: weight)),
+          ),
+          const SizedBox(width: 20),
+          Expanded(
+            flex: 6,
+            child: Row(
+              children: [
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 134),
+                    child: CustomPaint(
+                      size: const Size(double.infinity, 14),
+                      painter: _RoutePainter(color: problem ? c.problem : (on ? c.on : c.edge), connected: on && !problem),
                     ),
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 3,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        !on
+                            ? 'Real site'
+                            : host.isLocal
+                            ? 'This computer, port ${host.port}'
+                            : 'Server ${host.target}',
+                        style: TextStyle(fontWeight: weight, color: on ? c.ink : c.muted),
+                      ),
+                      if (detail != null)
+                        Text(detail, style: TextStyle(fontSize: 14, color: problem ? c.problem : c.muted)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          const SizedBox(width: 12),
+          TextButton(
+            onPressed: on && sync is Synced
+                ? () => ref.read(openAddressProvider)('${host.isLocal ? 'https' : 'http'}://${host.hostname}')
+                : null,
+            child: Text('Open', semanticsLabel: 'Open ${host.hostname}'),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            onPressed: onEdit,
+            child: Text('Edit', semanticsLabel: 'Edit ${host.hostname}'),
+          ),
+        ],
       ),
     );
   }
+}
+
+/// Solid line and filled end: traffic goes there. Dashed and hollow: it does not.
+class _RoutePainter extends CustomPainter {
+  final Color color;
+  final bool connected;
+  const _RoutePainter({required this.color, required this.connected});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const radius = 6.0;
+    final y = size.height / 2, end = size.width - radius * 2 - 10;
+    final line = Paint()
+      ..color = color
+      ..strokeWidth = connected ? 3 : 2;
+    if (connected) {
+      canvas.drawLine(Offset(0, y), Offset(end, y), line);
+    } else {
+      for (var x = 0.0; x + 5 <= end; x += 9) {
+        canvas.drawLine(Offset(x, y), Offset(x + 5, y), line);
+      }
+    }
+    canvas.drawCircle(
+      Offset(size.width - radius - 1, y),
+      connected ? radius : radius - 1,
+      Paint()
+        ..color = color
+        ..strokeWidth = 2
+        ..style = connected ? PaintingStyle.fill : PaintingStyle.stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_RoutePainter old) => old.color != color || old.connected != connected;
 }

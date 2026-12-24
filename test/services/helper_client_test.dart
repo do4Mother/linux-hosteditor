@@ -73,7 +73,7 @@ class _FakeProcess implements Process {
 Future<void> _startClient(HelperClient c, _FakeProcess fake) async {
   final s = c.start();
   await Future<void>.delayed(Duration.zero);
-  fake.reply({'ok': true, 'version': '1.0.0'});
+  fake.reply({'ok': true, 'version': '2.0.0'});
   await s;
 }
 
@@ -165,5 +165,14 @@ void main() {
     await f.catchError((_) {});
     await sub.cancel();
     expect(emitted.whereType<ApplyError>(), isNotEmpty);
+  });
+
+  test('refuses a version 1 helper, which would not clean up', () async {
+    final p = _FakeProcess();
+    final client = HelperClient(processFactory: () async => p);
+    final started = client.start();
+    await Future<void>.delayed(Duration.zero);
+    p.reply({'ok': true, 'version': '1.0.0'});
+    await expectLater(started, throwsA(isA<HelperError>().having((e) => e.code, 'code', 'helper_outdated')));
   });
 }

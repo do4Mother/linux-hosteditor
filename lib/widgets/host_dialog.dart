@@ -1,169 +1,148 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../models/host.dart';
 import '../theme/app_colors.dart';
-import 'dot.dart';
-import 'filled_btn.dart';
+
+sealed class HostDialogResult {
+  const HostDialogResult();
+}
+
+class SaveHost extends HostDialogResult {
+  final Host host;
+  const SaveHost(this.host);
+}
+
+class RemoveHost extends HostDialogResult {
+  const RemoveHost();
+}
 
 class HostDialog extends StatefulWidget {
   final Host? host;
   final List<Host> existing;
-  const HostDialog({super.key, required this.host, required this.existing});
+  final int newId;
+  const HostDialog({super.key, this.host, required this.existing, required this.newId});
 
   @override
   State<HostDialog> createState() => _HostDialogState();
 }
 
 class _HostDialogState extends State<HostDialog> {
-  late final TextEditingController hostname;
-  late final TextEditingController target;
-  late final TextEditingController note;
-  late Env env;
-  bool touched = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final h = widget.host;
-    hostname = TextEditingController(text: h?.hostname ?? '');
-    target = TextEditingController(text: h?.target ?? '');
-    note = TextEditingController(text: h?.note ?? '');
-    env = h?.env ?? Env.dev;
-  }
+  late final _name = TextEditingController(text: widget.host?.hostname);
+  late final _port = TextEditingController(text: '${widget.host?.port ?? Host.defaultPort}');
+  late final _address = TextEditingController(text: _local ? '' : widget.host?.target);
+  late bool _local = widget.host?.isLocal ?? true;
+  bool _tried = false;
 
   @override
   void dispose() {
-    hostname.dispose();
-    target.dispose();
-    note.dispose();
+    _name.dispose();
+    _port.dispose();
+    _address.dispose();
     super.dispose();
   }
 
-  bool get hostnameValid =>
-      RegExp(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$', caseSensitive: false).hasMatch(hostname.text);
-  bool get targetValid => target.text.isNotEmpty;
-  bool get duplicate => widget.host == null && widget.existing.any((h) => h.hostname == hostname.text && h.env == env);
-  bool get canSave => hostnameValid && targetValid && !duplicate;
+  String get _hostname => _name.text.trim().toLowerCase();
 
-  void _submit() {
-    setState(() => touched = true);
-    if (!canSave) return;
-    final base =
-        widget.host ?? Host(id: DateTime.now().millisecondsSinceEpoch, hostname: '', target: '', env: Env.dev, active: true, updated: 'just now');
-    Navigator.of(context).pop(base.copyWith(hostname: hostname.text.trim(), target: target.text.trim(), env: env, note: note.text.trim()));
+  String? get _nameError => !isValidHostname(_hostname)
+      ? 'Enter a domain without https://, for example stg2.example.com.'
+      : widget.existing.any((h) => h.hostname == _hostname && h.id != widget.host?.id)
+      ? 'This domain is already in your list.'
+      : null;
+
+  String? get _targetError {
+    if (!_local) {
+      return InternetAddress.tryParse(_address.text.trim()) == null
+          ? 'Enter an IP address, for example 203.0.113.10.'
+          : null;
+    }
+    final port = int.tryParse(_port.text.trim()) ?? 0;
+    return port < 1 || port > 65535 ? 'Enter a port from 1 to 65535.' : null;
   }
+
+  void _save() {
+    if (_nameError != null || _targetError != null) return setState(() => _tried = true);
+    final id = widget.host?.id ?? widget.newId, active = widget.host?.active ?? true;
+    Navigator.pop(
+      context,
+      SaveHost(
+        _local
+            ? Host.local(id: id, hostname: _hostname, port: int.parse(_port.text.trim()), active: active)
+            : Host.remote(id: id, hostname: _hostname, target: _address.text.trim(), active: active),
+      ),
+    );
+  }
+
+  Widget _field(String label, TextEditingController controller, {String? error, String? hint, bool autofocus = false}) =>
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ExcludeSemantics(child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600))),
+          const SizedBox(height: 6),
+          Semantics(
+            label: label,
+            child: TextField(
+              key: ValueKey(label),
+              controller: controller,
+              autofocus: autofocus,
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) => _save(),
+              style: const TextStyle(fontFamily: monoFamily, fontSize: 16),
+              decoration: InputDecoration(hintText: hint, errorText: _tried ? error : null),
+            ),
+          ),
+        ],
+      );
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     final isEdit = widget.host != null;
     return Dialog(
-      backgroundColor: AppColors.surfaceContainerHigh,
-      surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      backgroundColor: c.panel,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: c.edge)),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 560),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                isEdit ? 'Edit host' : 'New host redirect',
-                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w400, color: AppColors.onSurface),
-              ),
+              Text(isEdit ? 'Edit domain' : 'Add domain', style: Theme.of(context).textTheme.headlineSmall),
               const SizedBox(height: 20),
-              TextField(
-                controller: hostname,
-                autofocus: true,
-                onChanged: (_) => setState(() {}),
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
-                decoration: InputDecoration(
-                  labelText: 'Hostname',
-                  hintText: 'e.g. api.acme.com',
-                  prefixIcon: const Icon(Icons.public),
-                  helperText: 'The domain name to intercept',
-                  errorText: touched && !hostnameValid
-                      ? 'Enter a valid hostname (e.g. example.com)'
-                      : (touched && duplicate ? 'A host with this name already exists in this environment' : null),
-                ),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: target,
-                onChanged: (_) => setState(() {}),
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
-                decoration: InputDecoration(
-                  labelText: 'Target IP',
-                  hintText: '127.0.0.1',
-                  prefixIcon: const Icon(Icons.arrow_forward),
-                  helperText: 'IP address or hostname',
-                  errorText: touched && !targetValid ? 'Target is required' : null,
-                ),
-              ),
-              const SizedBox(height: 16),
-              const Padding(
-                padding: EdgeInsets.only(left: 4, bottom: 8),
-                child: Text('Environment', style: TextStyle(fontSize: 12, color: AppColors.onSurfaceVariant)),
-              ),
-              Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(color: AppColors.surfaceContainerLow, borderRadius: BorderRadius.circular(12)),
-                child: Row(
+              _field('Domain', _name, error: _nameError, hint: 'stg2.example.com', autofocus: true),
+              const SizedBox(height: 20),
+              const Text('When it is on, send it to', style: TextStyle(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              RadioGroup<bool>(
+                groupValue: _local,
+                onChanged: (v) => setState(() => _local = v!),
+                child: const Column(
                   children: [
-                    for (final e in Env.values)
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () => setState(() => env = e),
-                          child: Container(
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: env == e ? AppColors.secondaryContainer : Colors.transparent,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            alignment: Alignment.center,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Dot(color: e.accent, size: 8),
-                                const SizedBox(width: 8),
-                                Text(
-                                  e.label,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                    color: env == e ? AppColors.onSecondaryContainer : AppColors.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
+                    RadioListTile(value: true, title: Text('This computer'), contentPadding: EdgeInsets.zero, dense: true),
+                    RadioListTile(value: false, title: Text('Another server'), contentPadding: EdgeInsets.zero, dense: true),
                   ],
                 ),
               ),
               const SizedBox(height: 16),
-              TextField(
-                controller: note,
-                decoration: const InputDecoration(
-                  labelText: 'Description (optional)',
-                  hintText: 'What this redirect is for',
-                  prefixIcon: Icon(Icons.notes),
-                  helperText: 'Helps your future self remember',
-                ),
-              ),
+              if (_local)
+                _field('Dev server port', _port, error: _targetError, hint: '${Host.defaultPort}')
+              else
+                _field('Server IP address', _address, error: _targetError, hint: '203.0.113.10'),
               const SizedBox(height: 24),
               Row(
-                mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    style: TextButton.styleFrom(foregroundColor: AppColors.primary),
-                    child: const Text('Cancel'),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledBtn(label: isEdit ? 'Save changes' : 'Add host', onTap: _submit),
+                  if (isEdit)
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, const RemoveHost()),
+                      child: Text('Remove', style: TextStyle(color: c.problem)),
+                    ),
+                  const Spacer(),
+                  OutlinedButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+                  const SizedBox(width: 12),
+                  FilledButton(onPressed: _save, child: Text(isEdit ? 'Save changes' : 'Add and turn on')),
                 ],
               ),
             ],

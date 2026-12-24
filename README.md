@@ -1,20 +1,36 @@
 # hosteditor
 
-A Flutter desktop app for Linux that manages `/etc/hosts`-style hostname → IP redirects with a clean Material 3 dark UI. Edits are applied to the real `/etc/hosts` via a small privileged helper, so you type your password **at most once per app launch** instead of every time you reach for `sudo`.
+A Linux desktop app that opens a client's domain from your local dev server with one switch, over `http://` and `https://`. The site's repository needs no changes: Vite sees `localhost`, and the real domain arrives in `X-Forwarded-Host`.
 
 ## How it works
 
-- The app stores hosts in `~/.config/hosteditor/hosts.json` (your source of truth).
-- Active hosts are materialized into a managed block of `/etc/hosts`:
-  ```
-  # BEGIN hosteditor — DO NOT EDIT THIS BLOCK BY HAND
-  10.0.0.1   api.dev.local
-  192.168.1.5  db.staging.local
-  # END hosteditor
-  ```
-- Everything outside the markers is left untouched. Manual edits to `localhost`, IPv6 boilerplate, etc. survive.
-- The privileged `hosteditor-helper` runs as root via `pkexec` and stays alive for the session. Polkit caches your auth for ~5 min on top of that, so consecutive saves are silent.
-- Inactive hosts stay in the app DB but are omitted from `/etc/hosts` entirely.
+- **On:** the domain points to `127.0.0.1`, and a proxy inside the app passes it to your dev server's port. A domain can also go to another server's IP address, without the proxy.
+- **Off:** the domain opens the real site.
+- **Closing the app turns everything off**, also after a crash. Your switches come back at the next start. After a power cut the rules stay until you open the app again.
+- Changes go into a marked block of `/etc/hosts`. Everything outside it is left alone.
+- `hosteditor-helper` runs as root through `pkexec` while the app is open. It writes that block and copies bytes from ports 80 and 443 to the app. It reads no HTTP.
+- The proxy answers only for domains that are on.
+
+### HTTPS
+
+The app makes a certificate authority with `openssl` in `~/.config/hosteditor/certs`, readable only by you. Press **Trust certificate** to add it to Chrome and Firefox with `certutil`, then restart the browser. Anyone who gets `ca.key` could imitate websites to your browser, so never share that folder. Browsers installed as Flatpak or Snap keep their own list and need the certificate added by hand.
+
+To stop trusting it: `certutil -D -d sql:$HOME/.pki/nssdb -n "Hosteditor local authority"`, the same for your Firefox profile folder, then delete the `certs` folder.
+
+## Install
+
+Download [hosteditor-x86_64.AppImage](https://github.com/do4Mother/linux-hosteditor/releases/latest/download/hosteditor-x86_64.AppImage), then:
+
+```bash
+chmod +x hosteditor-x86_64.AppImage
+./hosteditor-x86_64.AppImage
+```
+
+It runs on 64-bit Intel and AMD desktops with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, current Arch) that have GTK 3, FUSE and the programs under [Requirements](#requirements). It does not run on Alpine, and NixOS needs `appimage-run`.
+
+Root cannot read inside a running AppImage, so the app copies its helper to `~/.local/share/hosteditor/` at each start and asks for your password to run it from there. A program already running as you could replace that copy. `make install` keeps the helper owned by root instead.
+
+Every merge to the main branch is tested, built and released by `.github/workflows/appimage.yml`. The version is the first two numbers in `pubspec.yaml` plus the build number.
 
 ## Building from source
 
@@ -23,6 +39,8 @@ flutter pub get
 cd helper && dart pub get && cd ..
 make -C linux/packaging build
 ```
+
+`make -C linux/packaging appimage` also packs `build/hosteditor-x86_64.AppImage`.
 
 `make build` runs both `flutter build linux --release` and `dart compile exe` on the helper.
 
@@ -36,11 +54,11 @@ This installs:
 
 | Path | Purpose |
 |---|---|
-| `/usr/bin/hosteditor` | Flutter GUI |
+| `/usr/bin/hosteditor` | Launcher for the GUI |
 | `/usr/libexec/hosteditor-helper` | Privileged helper (NOT setuid) |
 | `/usr/share/polkit-1/actions/com.hosteditor.apply.policy` | Polkit action — pins privileged execution to the helper path |
 | `/usr/share/applications/hosteditor.desktop` | Desktop menu entry |
-| `/usr/share/hosteditor/data/`, `/usr/share/hosteditor/lib/` | Flutter bundle support files |
+| `/usr/lib/hosteditor/` | Flutter bundle |
 
 To uninstall: `sudo make -C linux/packaging uninstall`.
 
@@ -48,23 +66,20 @@ To uninstall: `sudo make -C linux/packaging uninstall`.
 
 ## Running in development
 
-You don't need to install system-wide to develop. Point the GUI at a local helper build and a scratch DB:
+No install, root or password is needed: work on a scratch hosts file and unprivileged ports.
 
 ```bash
+cp /etc/hosts /tmp/hosteditor-hosts
+HOSTEDITOR_HELPER_DIRECT=1 \
 HOSTEDITOR_HELPER_PATH="$PWD/helper/build/hosteditor-helper" \
+HOSTEDITOR_TARGET_HOSTS=/tmp/hosteditor-hosts \
+HOSTEDITOR_HTTP_PORT=18081 HOSTEDITOR_HTTPS_PORT=18443 \
 HOSTEDITOR_DB_PATH=/tmp/hosteditor-dev.json \
+HOSTEDITOR_CERT_DIR=/tmp/hosteditor-certs \
 flutter run -d linux
 ```
 
-The first time you add or edit a host, polkit will prompt for your password. After that, no further prompts until you quit the app.
-
-Environment variables:
-
-| Variable | Used by | Effect |
-|---|---|---|
-| `HOSTEDITOR_HELPER_PATH` | GUI | Path to the helper binary. Default `/usr/libexec/hosteditor-helper`. |
-| `HOSTEDITOR_DB_PATH` | GUI | Override the app DB location. Default `~/.config/hosteditor/hosts.json`. |
-| `HOSTEDITOR_TARGET_HOSTS` | helper | Override the target hosts file (used by the helper's tests). Default `/etc/hosts`. |
+`pkexec` clears the environment, so these variables never reach the installed helper.
 
 ## Tests
 
@@ -74,12 +89,12 @@ flutter analyze                        # must be clean
 (cd helper && dart test && dart analyze)   # helper side
 ```
 
-The widget test sets a 1400x900 viewport. Helper tests run against temp files; they never touch the real `/etc/hosts`.
+Tests use temporary files and random ports. They never touch the real `/etc/hosts` or your browser.
 
 ## Requirements
 
 - Linux desktop with a polkit authentication agent running in your session. Every mainstream desktop (GNOME, KDE, Cinnamon, XFCE) ships one. Tiling WMs (Hyprland, Sway, i3) usually need `polkit-gnome` or equivalent installed and autostarted.
-- `pkexec` on `PATH` (part of polkit).
+- `pkexec` (part of polkit), `openssl`, and `certutil` (package `nss`, `libnss3-tools` or `nss-tools`).
 - Flutter SDK with Linux desktop support enabled.
 - Dart SDK ≥ 3.12.0.
 
@@ -87,18 +102,14 @@ The widget test sets a 1400x900 viewport. Helper tests run against temp files; t
 
 ```
 lib/
-  models/           Host, Env, Ping
-  data/             initialHosts (test fixture only; not loaded at runtime)
-  providers/        Riverpod state — see providers.dart
-  services/         HostsFileWriter, HostStore, HelperClient, ApplyStatus
-  theme/            Material 3 dark palette
-  widgets/          One widget per file; barrel at widgets.dart
-
-helper/             Standalone Dart project — the privileged side-car
-  bin/              Entry point
-  lib/              MarkerBlock, HostLineValidator, AtomicWriter
-  test/
-
-linux/packaging/    Polkit policy, .desktop entry, install Makefile
-docs/superpowers/   Design spec + implementation plan
+  models/      Host
+  providers/   Riverpod state, see providers.dart
+  services/    RedirectEngine, LocalProxy, Certificates, HelperClient, HostStore, HostsFileWriter
+  theme/       Colours and theme, dark and light
+  widgets/     Window, row, dialog
+helper/        The root helper, a separate Dart project
+linux/packaging/  Polkit policy, .desktop entry, install Makefile
+docs/          Design notes
 ```
+
+The fonts are Atkinson Hyperlegible Next and Mono, under the licence in `assets/fonts/OFL.txt`.

@@ -3,252 +3,212 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/host.dart';
 import '../providers/providers.dart';
-import '../services/apply_status.dart';
+import '../services/redirect_engine.dart';
 import '../theme/app_colors.dart';
-import 'apply_status_indicator.dart';
-import 'confirm_dialog.dart';
 import 'host_dialog.dart';
-import 'main_panel.dart';
-import 'sidebar.dart';
+import 'host_row.dart';
 
-enum _SnackKind { def, success }
-
-class HostEditorHome extends ConsumerStatefulWidget {
+class HostEditorHome extends ConsumerWidget {
   const HostEditorHome({super.key});
 
-  @override
-  ConsumerState<HostEditorHome> createState() => _HostEditorHomeState();
-}
-
-class _HostEditorHomeState extends ConsumerState<HostEditorHome> {
-  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
-
-  void _snack(String msg, {_SnackKind kind = _SnackKind.def, String? actionLabel, VoidCallback? onAction}) {
-    final messenger = _messengerKey.currentState;
-    if (messenger == null) return;
-    messenger.clearSnackBars();
-    messenger.showSnackBar(
-      SnackBar(
-        duration: const Duration(milliseconds: 4200),
-        backgroundColor: AppColors.surfaceContainerHighest,
-        behavior: SnackBarBehavior.floating,
-        margin: const EdgeInsets.only(bottom: 24, left: 24, right: 24),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-        content: Row(
-          children: [
-            if (kind != _SnackKind.def) ...[const Icon(Icons.check_circle, size: 20, color: AppColors.success), const SizedBox(width: 16)],
-            Expanded(
-              child: Text(msg, style: const TextStyle(fontSize: 14, color: AppColors.onSurface)),
-            ),
-          ],
-        ),
-        action: actionLabel != null ? SnackBarAction(label: actionLabel, textColor: AppColors.primary, onPressed: onAction ?? () {}) : null,
-      ),
-    );
-  }
-
-  Future<void> _openHostDialog({Host? host}) async {
-    final existing = ref.read(hostsProvider);
-    final edited = await showDialog<Host>(
-      context: context,
-      barrierColor: Colors.black54,
-      builder: (_) => HostDialog(host: host, existing: existing),
-    );
-    if (edited == null) return;
+  Future<void> _edit(BuildContext context, WidgetRef ref, [Host? host]) async {
     final notifier = ref.read(hostsProvider.notifier);
-    if (host == null) {
-      notifier.add(edited);
-      _snack('Added ${edited.hostname}', kind: _SnackKind.success);
-    } else {
-      notifier.update(edited);
-      _snack('Updated ${edited.hostname}', kind: _SnackKind.success);
+    final result = await showDialog<HostDialogResult>(
+      context: context,
+      builder: (_) => HostDialog(host: host, existing: ref.read(hostsProvider) ?? const [], newId: notifier.nextId()),
+    );
+    switch (result) {
+      case SaveHost(:final host):
+        notifier.save(host);
+      case RemoveHost():
+        notifier.remove(host!);
+      case null:
     }
   }
 
-  Future<void> _confirmDelete(Host host) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierColor: Colors.black54,
-      builder: (_) => ConfirmDialog(
-        icon: Icons.delete_forever,
-        title: 'Delete host?',
-        body: RichText(
-          text: TextSpan(
-            style: const TextStyle(fontSize: 14, color: AppColors.onSurfaceVariant),
-            children: [
-              const TextSpan(text: 'The redirect '),
-              TextSpan(text: host.hostname, style: mono.copyWith(color: AppColors.onSurface)),
-              const TextSpan(text: ' → '),
-              TextSpan(text: host.target, style: mono.copyWith(color: AppColors.onSurface)),
-              const TextSpan(text: " will be removed. You'll have a brief window to undo from the snackbar."),
-            ],
-          ),
-        ),
-        confirmLabel: 'Delete',
-      ),
-    );
-    if (ok != true) return;
-    final backup = ref.read(hostsProvider.notifier).deleteOne(host.id);
-    _snack(
-      'Deleted ${host.hostname}',
-      kind: _SnackKind.success,
-      actionLabel: 'UNDO',
-      onAction: () => ref.read(hostsProvider.notifier).restore(backup),
-    );
-  }
-
-  Future<void> _confirmBulkDelete() async {
-    final selected = ref.read(selectedProvider);
-    final n = selected.length;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierColor: Colors.black54,
-      builder: (_) => ConfirmDialog(
-        icon: Icons.delete_forever,
-        title: 'Delete $n hosts?',
-        body: Text('$n redirects will be permanently removed.', style: const TextStyle(fontSize: 14, color: AppColors.onSurfaceVariant)),
-        confirmLabel: 'Delete all',
-      ),
-    );
-    if (ok != true) return;
-    final ids = Set<int>.from(selected);
-    final backup = ref.read(hostsProvider.notifier).deleteMany(ids);
-    ref.read(selectedProvider.notifier).clear();
-    _snack(
-      '$n host${n == 1 ? '' : 's'} deleted',
-      kind: _SnackKind.success,
-      actionLabel: 'UNDO',
-      onAction: () => ref.read(hostsProvider.notifier).restore(backup),
-    );
-  }
-
-  Future<void> _showRowMenu(Host host, RelativeRect pos) async {
-    final action = await showMenu<String>(
-      context: context,
-      position: pos,
-      color: AppColors.surfaceContainerHigh,
-      surfaceTintColor: Colors.transparent,
-      items: [
-        _menuItem('edit', Icons.edit, 'Edit…'),
-        _menuItem('duplicate', Icons.content_copy, 'Duplicate'),
-        _menuItem('toggle', host.active ? Icons.toggle_off : Icons.toggle_on, host.active ? 'Disable' : 'Enable'),
-        _menuItem('ping', Icons.network_ping, 'Test connection'),
-        const PopupMenuDivider(),
-        _menuItem('delete', Icons.delete, 'Delete…', danger: true),
-      ],
-    );
-    switch (action) {
-      case 'edit':
-        await _openHostDialog(host: host);
-      case 'duplicate':
-        ref.read(hostsProvider.notifier).duplicate(host.id);
-        _snack('Host duplicated', kind: _SnackKind.success);
-      case 'toggle':
-        ref.read(hostsProvider.notifier).toggle(host.id);
-      case 'ping':
-        ref.read(pingsProvider.notifier).start(host.id);
-      case 'delete':
-        await _confirmDelete(host);
+  Future<void> _trust(WidgetRef ref) async {
+    final notice = ref.read(noticeProvider.notifier);
+    try {
+      await ref.read(certificatesProvider).trust();
+      notice.state = (text: 'Certificate trusted. Restart your browser to use it.', undo: null);
+    } catch (e) {
+      notice.state = (text: describeFailure(e), undo: null);
     }
+    ref.invalidate(certificateTrustedProvider);
   }
 
-  PopupMenuItem<String> _menuItem(String v, IconData icon, String label, {bool danger = false}) {
-    final color = danger ? AppColors.error : AppColors.onSurface;
-    return PopupMenuItem<String>(
-      value: v,
-      height: 48,
-      child: Row(
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hosts = ref.watch(hostsProvider);
+    if (hosts == null) return const Scaffold(body: Center(child: Text('Reading your domains')));
+
+    final c = AppColors.of(context);
+    final text = Theme.of(context).textTheme;
+    final sync = ref.watch(syncStatusProvider);
+    final notice = ref.watch(noticeProvider);
+    final trusted = ref.watch(certificateTrustedProvider).valueOrNull;
+    final on = hosts.where((h) => h.active).length;
+    final local = hosts.where((h) => h.active && h.isLocal).length;
+    final (headline, subline) = _summary(hosts, sync, local, on - local);
+
+    return Scaffold(
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(icon, size: 20, color: danger ? AppColors.error : AppColors.onSurfaceVariant),
-          const SizedBox(width: 12),
-          Text(label, style: TextStyle(fontSize: 14, color: color)),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(32, 32, 32, 24),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(headline, style: text.headlineLarge),
+                        const SizedBox(height: 6),
+                        Text(subline, style: TextStyle(color: c.muted)),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                if (hosts.isNotEmpty) ...[
+                  OutlinedButton(
+                    onPressed: on == 0 ? null : ref.read(hostsProvider.notifier).turnAllOff,
+                    child: const Text('Turn all off'),
+                  ),
+                  const SizedBox(width: 16),
+                  FilledButton(onPressed: () => _edit(context, ref), child: const Text('Add domain')),
+                ],
+              ],
+            ),
+          ),
+          if (sync is SyncFailed)
+            _Banner(
+              title: 'Your changes are not applied',
+              body: sync.reason,
+              color: c.problem,
+              action: 'Try again',
+              onAction: ref.read(hostsProvider.notifier).sync,
+            ),
+          if (trusted == false && hosts.any((h) => h.isLocal))
+            _Banner(
+              title: 'Your browser does not trust the local certificate yet',
+              body: 'Until it does, https addresses show a warning. The certificate and its key stay on this computer.',
+              color: c.edge,
+              action: 'Trust certificate',
+              onAction: () => _trust(ref),
+            ),
+          Expanded(
+            child: hosts.isEmpty
+                ? _FirstDomain(onAdd: () => _edit(context, ref))
+                : ListView(
+                    children: [
+                      for (final h in hosts) HostRow(key: ValueKey(h.id), host: h, onEdit: () => _edit(context, ref, h)),
+                    ],
+                  ),
+          ),
+          Container(
+            constraints: const BoxConstraints(minHeight: 64),
+            decoration: BoxDecoration(border: Border(top: BorderSide(color: c.rule))),
+            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      notice?.text ?? 'Closing this window turns everything off. Your switches come back when you open it.',
+                      style: TextStyle(fontSize: 15, color: c.muted),
+                    ),
+                  ),
+                ),
+                if (notice?.undo != null)
+                  OutlinedButton(onPressed: ref.read(hostsProvider.notifier).undo, child: const Text('Undo')),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _maybeBanner(BuildContext context, WidgetRef ref) {
-    final dismissed = ref.watch(firstWriteBannerDismissedProvider);
-    if (dismissed) return const SizedBox.shrink();
-    return MaterialBanner(
-      content: const Text(
-        "Editing /etc/hosts needs admin permission. You'll be prompted once.",
-      ),
-      leading: const Icon(Icons.info_outline),
-      actions: [
-        TextButton(
-          onPressed: () =>
-              ref.read(firstWriteBannerDismissedProvider.notifier).state = true,
-          child: const Text('Got it'),
-        ),
-      ],
+  static (String, String) _summary(List<Host> hosts, SyncStatus sync, int local, int remote) {
+    String domains(int n, String one, String many) => '$n ${n == 1 ? 'domain $one' : 'domains $many'}';
+    if (hosts.isEmpty) return ('No domains yet', 'Your hosts file has not been changed.');
+    if (sync is Syncing) return ('Applying your changes', 'You may be asked for your admin password.');
+    if (sync is SyncFailed) return ('Something needs your attention', 'The switches below may not match your computer.');
+    return (
+      local == 0 ? 'No domain opens your local site' : '${domains(local, 'opens', 'open')} your local site',
+      remote == 0
+          ? 'The rest open the real site.'
+          : '${domains(remote, 'goes', 'go')} to another server. The rest open the real site.',
     );
   }
+}
+
+class _Banner extends StatelessWidget {
+  final String title, body, action;
+  final Color color;
+  final VoidCallback onAction;
+  const _Banner({
+    required this.title,
+    required this.body,
+    required this.color,
+    required this.action,
+    required this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.fromLTRB(32, 0, 32, 24),
+    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+    decoration: BoxDecoration(border: Border.all(color: color, width: 2), borderRadius: BorderRadius.circular(8)),
+    child: Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text(body),
+            ],
+          ),
+        ),
+        const SizedBox(width: 16),
+        OutlinedButton(onPressed: onAction, child: Text(action)),
+      ],
+    ),
+  );
+}
+
+class _FirstDomain extends StatelessWidget {
+  final VoidCallback onAdd;
+  const _FirstDomain({required this.onAdd});
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<ApplyStatus>(applyStatusProvider, (prev, next) {
-      if (next is ApplyError && prev is! ApplyError) {
-        _messengerKey.currentState?.showSnackBar(
-          SnackBar(
-            content: Text('Could not update /etc/hosts: ${next.message}'),
-            action: SnackBarAction(
-              label: 'Retry',
-              onPressed: () => ref.read(hostsProvider.notifier).retrySync(),
-            ),
-          ),
-        );
-      }
-    });
-
-    return ScaffoldMessenger(
-      key: _messengerKey,
-      child: Scaffold(
-        backgroundColor: AppColors.windowBg,
-        body: Column(
+    final c = AppColors.of(context);
+    return Container(
+      alignment: Alignment.topLeft,
+      decoration: BoxDecoration(border: Border(top: BorderSide(color: c.rule))),
+      padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _maybeBanner(context, ref),
-            Expanded(
-              child: Center(
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: AppColors.surface,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: AppColors.windowBorder),
-                    boxShadow: const [BoxShadow(color: Color(0x4D000000), blurRadius: 10, offset: Offset(0, 6), spreadRadius: 4)],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Sidebar(onNewHost: () => _openHostDialog()),
-                      Expanded(
-                        child: Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.end,
-                                children: const [
-                                  ApplyStatusIndicator(),
-                                ],
-                              ),
-                            ),
-                            Expanded(
-                              child: MainPanel(
-                                onNewHost: () => _openHostDialog(),
-                                onRowMenu: _showRowMenu,
-                                onBulkDelete: _confirmBulkDelete,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+            Text('Which site are you working on?', style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 8),
+            Text(
+              'Add its domain, for example stg2.example.com. Turn it on to open your local version at that address, '
+              'and off to get the real site back.',
+              style: TextStyle(color: c.muted),
             ),
+            const SizedBox(height: 24),
+            FilledButton(onPressed: onAdd, child: const Text('Add your first domain')),
           ],
         ),
       ),

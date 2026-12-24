@@ -64,9 +64,14 @@ class HelperClient {
     unawaited(_process!.exitCode.then((_) => _onProcessDone()));
     try {
       // Extended timeout: pkexec auth dialog can take several seconds.
-      final reply = await _sendRaw({'op': 'ping'}, timeout: const Duration(seconds: 30));
+      final reply = await _sendRaw({'op': 'ping'}, timeout: const Duration(minutes: 2));
       if (reply['ok'] != true) {
         throw HelperError('ping failed', 'ping_failed');
+      }
+      // A version 1 helper neither forwards ports nor cleans up after the app.
+      if (reply['version'].toString().startsWith('1.')) {
+        unawaited(_process!.stdin.close()); // It exits by itself.
+        throw const HelperError('the installed helper is version 1', 'helper_outdated');
       }
       _statusCtl.add(const Idle());
     } catch (e) {
@@ -95,6 +100,22 @@ class HelperClient {
     } on HelperError catch (e) {
       _statusCtl.add(ApplyError(e.message));
       rethrow;
+    }
+  }
+
+  /// Sends 127.0.0.1:80 and :443 to these unprivileged ports.
+  Future<void> forward({required int http, required int https}) =>
+      _command({'op': 'forward', 'http': http, 'https': https});
+
+  Future<void> unforward() => _command({'op': 'unforward'});
+
+  bool get isRunning => _process != null && !_processDone;
+
+  Future<void> _command(Map<String, dynamic> payload) async {
+    await start();
+    final reply = await _sendRaw(payload, timeout: const Duration(seconds: 10));
+    if (reply['ok'] != true) {
+      throw HelperError(reply['error']?.toString() ?? 'unknown', reply['code']?.toString() ?? 'unknown');
     }
   }
 

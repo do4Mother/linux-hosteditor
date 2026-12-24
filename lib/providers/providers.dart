@@ -1,213 +1,158 @@
 import 'dart:async';
-import 'dart:math';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/host.dart';
-import '../models/ping.dart';
-import '../services/apply_status.dart';
-import '../services/helper_client.dart';
+import '../services/certificates.dart';
 import '../services/host_store.dart';
-import '../services/hosts_file_writer.dart';
+import '../services/redirect_engine.dart';
 
-final hostStoreProvider = Provider<HostStore>(
-  (ref) => throw UnimplementedError('hostStoreProvider must be overridden'),
-);
+final hostStoreProvider = Provider<HostStore>((ref) => throw UnimplementedError('must be overridden'));
+final engineProvider = Provider<RedirectEngine>((ref) => throw UnimplementedError('must be overridden'));
+final certificatesProvider = Provider<Certificates>((ref) => throw UnimplementedError('must be overridden'));
 
-final helperClientProvider = Provider<HelperClient>(
-  (ref) => throw UnimplementedError('helperClientProvider must be overridden'),
-);
+/// Whether the computer matches the switches.
+sealed class SyncStatus {
+  const SyncStatus();
+}
 
-final applyStatusProvider = StateProvider<ApplyStatus>((ref) => const Idle());
+class Synced extends SyncStatus {
+  const Synced();
+}
 
-class HostsNotifier extends Notifier<List<Host>> {
-  int _nextId = 100;
-  Timer? _debounce;
+class Syncing extends SyncStatus {
+  const Syncing();
+}
+
+class SyncFailed extends SyncStatus {
+  final String reason;
+  const SyncFailed(this.reason);
+}
+
+final syncStatusProvider = StateProvider<SyncStatus>((ref) => const Synced());
+
+/// The last thing that happened, and the list to go back to on Undo.
+typedef Notice = ({String text, List<Host>? undo});
+
+final noticeProvider = StateProvider<Notice?>((ref) => null);
+
+/// Null while the saved list is being read.
+class HostsNotifier extends Notifier<List<Host>?> {
+  Future<void>? _running;
+  bool _changedWhileRunning = false;
 
   @override
-  List<Host> build() {
-    ref.onDispose(() => _debounce?.cancel());
-    Future.microtask(() async {
-      final loaded = await ref.read(hostStoreProvider).load();
-      if (loaded.isNotEmpty) {
-        state = loaded;
-        _nextId = loaded.map((h) => h.id).fold<int>(0, (a, b) => a > b ? a : b) + 1;
-      }
-    });
-    return const [];
+  List<Host>? build() {
+    Future.microtask(_load);
+    return null;
   }
 
-  void add(Host h) {
-    state = [h.copyWith(updated: 'just now'), ...state];
-    _scheduleSync();
-  }
-
-  void update(Host h) {
-    final updated = h.copyWith(updated: 'just now');
-    state = [
-      for (final x in state)
-        if (x.id == updated.id) updated else x,
-    ];
-    _scheduleSync();
-  }
-
-  void toggle(int id) {
-    state = [
-      for (final h in state)
-        if (h.id == id) h.copyWith(active: !h.active, updated: 'just now') else h,
-    ];
-    _scheduleSync();
-  }
-
-  void bulkSetActive(Set<int> ids, bool active) {
-    state = [
-      for (final h in state)
-        if (ids.contains(h.id)) h.copyWith(active: active, updated: 'just now') else h,
-    ];
-    _scheduleSync();
-  }
-
-  void duplicate(int id) {
-    final h = state.firstWhere((x) => x.id == id);
-    final dup = Host(
-      id: _nextId++,
-      hostname: '${h.hostname}.copy',
-      target: h.target,
-      env: h.env,
-      active: h.active,
-      note: h.note,
-      updated: 'just now',
-    );
-    state = [dup, ...state];
-    _scheduleSync();
-  }
-
-  List<Host> deleteOne(int id) {
-    final backup = List<Host>.from(state);
-    state = state.where((x) => x.id != id).toList();
-    _scheduleSync();
-    return backup;
-  }
-
-  List<Host> deleteMany(Set<int> ids) {
-    final backup = List<Host>.from(state);
-    state = state.where((x) => !ids.contains(x.id)).toList();
-    _scheduleSync();
-    return backup;
-  }
-
-  void restore(List<Host> backup) {
-    state = backup;
-    _scheduleSync();
-  }
-
-  int nextId() => _nextId++;
-
-  Future<void> retrySync() => _syncNow();
-
-  void _scheduleSync() {
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 300), _syncNow);
-  }
-
-  Future<void> _syncNow() async {
-    final snapshot = state;
+  Future<void> _load() async {
     try {
-      await ref.read(hostStoreProvider).save(snapshot);
-      final body = HostsFileWriter.render(snapshot);
-      await ref.read(helperClientProvider).apply(body);
-      ref.read(applyStatusProvider.notifier).state = const Idle();
+      state = _sorted(await ref.read(hostStoreProvider).load());
     } catch (e) {
-      ref.read(applyStatusProvider.notifier).state = ApplyError(e.toString());
+      state = const [];
+      ref.read(syncStatusProvider.notifier).state = SyncFailed('Your saved list could not be read: $e');
+      return;
     }
-  }
-}
-
-final hostsProvider = NotifierProvider<HostsNotifier, List<Host>>(HostsNotifier.new);
-
-final activeNavProvider = StateProvider<String>((ref) => 'all');
-final filterStatusProvider = StateProvider<String>((ref) => 'all');
-final searchProvider = StateProvider<String>((ref) => '');
-final firstWriteBannerDismissedProvider = StateProvider<bool>((ref) => false);
-
-class SelectedNotifier extends Notifier<Set<int>> {
-  @override
-  Set<int> build() => <int>{};
-
-  void toggle(int id) {
-    final next = Set<int>.from(state);
-    if (!next.add(id)) next.remove(id);
-    state = next;
+    await sync();
   }
 
-  void clear() => state = <int>{};
+  List<Host> get _hosts => state ?? const [];
 
-  void toggleAll(Set<int> visibleIds) {
-    final all = visibleIds.isNotEmpty && visibleIds.every(state.contains);
-    final next = Set<int>.from(state);
-    if (all) {
-      next.removeAll(visibleIds);
-    } else {
-      next.addAll(visibleIds);
-    }
-    state = next;
-  }
-}
-
-final selectedProvider = NotifierProvider<SelectedNotifier, Set<int>>(SelectedNotifier.new);
-
-class PingsNotifier extends Notifier<Map<int, Ping>> {
-  final Map<int, Timer> _timers = {};
-  final _rand = Random();
-
-  @override
-  Map<int, Ping> build() {
-    ref.onDispose(() {
-      for (final t in _timers.values) {
-        t.cancel();
-      }
-      _timers.clear();
-    });
-    return <int, Ping>{};
+  void toggle(Host host) {
+    final on = !host.active;
+    _change(
+      [for (final h in _hosts) h.id == host.id ? h.withActive(on) : h],
+      !on
+          ? '${host.hostname} opens the real site again.'
+          : host.isLocal
+          ? '${host.hostname} now opens your local site.'
+          : '${host.hostname} now goes to ${host.target}.',
+    );
   }
 
-  void start(int id) {
-    _timers[id]?.cancel();
-    state = {...state, id: const Ping('pending')};
-    final ms = 200 + _rand.nextInt(700);
-    _timers[id] = Timer(Duration(milliseconds: ms), () {
-      final ok = _rand.nextDouble() > 0.18;
-      state = {...state, id: Ping(ok ? 'ok' : 'fail', ms)};
-      _timers[id] = Timer(const Duration(milliseconds: 4500), () {
-        final next = Map<int, Ping>.from(state)..remove(id);
-        state = next;
-      });
-    });
+  void turnAllOff() => _change([for (final h in _hosts) h.withActive(false)], 'All domains open the real site.', canUndo: true);
+
+  /// Adds [host], or replaces the one with the same id.
+  void save(Host host) {
+    final isNew = _hosts.every((h) => h.id != host.id);
+    _change(
+      [
+        for (final h in _hosts)
+          if (h.id != host.id) h,
+        host,
+      ],
+      isNew ? 'Added ${host.hostname} and turned it on.' : 'Saved ${host.hostname}.',
+    );
   }
-}
 
-final pingsProvider = NotifierProvider<PingsNotifier, Map<int, Ping>>(PingsNotifier.new);
+  void remove(Host host) =>
+      _change([for (final h in _hosts) if (h.id != host.id) h], 'Removed ${host.hostname}.', canUndo: true);
 
-final filteredHostsProvider = Provider<List<Host>>((ref) {
-  final hosts = ref.watch(hostsProvider);
-  final activeNav = ref.watch(activeNavProvider);
-  final filterStatus = ref.watch(filterStatusProvider);
-  final search = ref.watch(searchProvider);
-  return hosts.where((h) {
-    if (activeNav == 'inactive') {
-      if (h.active) return false;
-    } else if (activeNav != 'all') {
-      final navEnv = Env.values.firstWhere((e) => e.name == activeNav);
-      if (h.env != navEnv) return false;
-    }
-    if (filterStatus == 'active' && !h.active) return false;
-    if (filterStatus == 'inactive' && h.active) return false;
-    if (search.isNotEmpty) {
-      final q = search.toLowerCase();
-      if (!h.hostname.toLowerCase().contains(q) && !h.target.toLowerCase().contains(q) && !h.note.toLowerCase().contains(q)) {
-        return false;
+  void undo() {
+    final before = ref.read(noticeProvider)?.undo;
+    if (before != null) _change(before, 'Restored.');
+  }
+
+  int nextId() => _hosts.fold(0, (highest, h) => h.id > highest ? h.id : highest) + 1;
+
+  void _change(List<Host> hosts, String text, {bool canUndo = false}) {
+    ref.read(noticeProvider.notifier).state = (text: text, undo: canUndo ? _hosts : null);
+    state = _sorted(hosts);
+    unawaited(sync());
+  }
+
+  static List<Host> _sorted(List<Host> hosts) => [...hosts]..sort((a, b) => a.hostname.compareTo(b.hostname));
+
+  /// One run at a time. Changes made during a run are applied right after it.
+  Future<void> sync() {
+    _changedWhileRunning = true;
+    return _running ??= _syncLoop().whenComplete(() => _running = null);
+  }
+
+  Future<void> _syncLoop() async {
+    final status = ref.read(syncStatusProvider.notifier);
+    final store = ref.read(hostStoreProvider), engine = ref.read(engineProvider);
+    status.state = const Syncing();
+    SyncStatus result = const Synced();
+    while (_changedWhileRunning) {
+      _changedWhileRunning = false;
+      final hosts = _hosts;
+      try {
+        await store.save(hosts);
+        await engine.apply(hosts);
+        result = const Synced();
+      } catch (e) {
+        result = SyncFailed(describeFailure(e));
       }
     }
-    return true;
-  }).toList();
+    status.state = result;
+  }
+}
+
+final hostsProvider = NotifierProvider<HostsNotifier, List<Host>?>(HostsNotifier.new);
+
+/// Whether a dev server answers on a port. Checked again every few seconds.
+final portAnswersProvider = StreamProvider.autoDispose.family<bool, int>((ref, port) async* {
+  var watching = true;
+  ref.onDispose(() => watching = false);
+  while (watching) {
+    try {
+      (await Socket.connect('localhost', port, timeout: const Duration(seconds: 1))).destroy();
+      yield true;
+    } on SocketException {
+      yield false;
+    }
+    await Future<void>.delayed(const Duration(seconds: 3));
+  }
 });
+
+final certificateTrustedProvider = FutureProvider<bool>((ref) => ref.watch(certificatesProvider).isTrusted());
+
+/// Opens an address in the default browser.
+final openAddressProvider = Provider<Future<void> Function(String)>(
+  (ref) =>
+      (address) => Process.start('xdg-open', [address], mode: ProcessStartMode.detached),
+);

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=HostEditor
-Comment=Manage /etc/hosts redirects
+Comment=Send client domains to your local dev server
 Exec=/usr/bin/hosteditor
 Icon=hosteditor
 Terminal=false
